@@ -451,7 +451,7 @@ jobs:
             # so a syntax error has to be caught here instead of in the field.
             sh -n out/img/anykernel.sh || { echo "::error::anykernel.sh fails sh -n after templating"; exit 1; }
             cp out/Image.gz-dtb/Image.gz-dtb out/img/Image.gz-dtb
-            ZIP_NAME="BakaSU-${{ matrix.device }}-${VARIANT_UC}-v${RUN_ID}-$(date +%Y%m%d).zip"
+            ZIP_NAME="BakaSU-SUSFS-${{ matrix.device }}-${VARIANT_UC}-v${RUN_ID}-$(date +%Y%m%d).zip"
             ( cd out/img && zip -r9 "$GITHUB_WORKSPACE/artifacts/$ZIP_NAME" . )
             unzip -l "artifacts/$ZIP_NAME" | tail -n 12
             echo "::endgroup::"
@@ -506,12 +506,12 @@ jobs:
         run: |
           set -eu
           # 6 devices x 3 variants (NSE / SE / DYNAMIC).
-          n=$(ls artifacts/BakaSU-*.zip 2>/dev/null | wc -l)
-          ls -la artifacts/BakaSU-*.zip
+          n=$(ls artifacts/BakaSU-SUSFS-*.zip 2>/dev/null | wc -l)
+          ls -la artifacts/BakaSU-SUSFS-*.zip
           [ "$n" -eq 18 ] || { echo "::error::expected 18 zips, found $n"; exit 1; }
           for d in beryllium dipper equuleus perseus polaris ursa; do
             for v in NSE SE DYNAMIC; do
-              ls artifacts/BakaSU-$d-$v-*.zip >/dev/null 2>&1 \
+              ls artifacts/BakaSU-SUSFS-$d-$v-*.zip >/dev/null 2>&1 \
                 || { echo "::error::missing zip for $d / $v"; exit 1; }
             done
           done
@@ -554,7 +554,7 @@ jobs:
             echo "|---|---|---|---|"
             while IFS='|' read -r d m; do
               for v in NSE SE DYNAMIC; do
-                f=$(ls artifacts/BakaSU-$d-$v-*.zip 2>/dev/null | head -n1)
+                f=$(ls artifacts/BakaSU-SUSFS-$d-$v-*.zip 2>/dev/null | head -n1)
                 [ -n "$f" ] || { echo "::error::zip $d/$v hilang"; exit 1; }
                 echo "| \`$d\` | $m | \`$v\` | \`$(basename "$f")\` |"
               done
@@ -644,4 +644,4 @@ jobs:
           body_path: RELEASE_NOTES.md
           draft: false
           prerelease: true
-          files: artifacts/BakaSU-*.zip
+          files: artifacts/BakaSU-SUSFS-*.zip
