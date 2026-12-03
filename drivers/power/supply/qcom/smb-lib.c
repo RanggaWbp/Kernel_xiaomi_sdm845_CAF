@@ -4554,6 +4554,10 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 		smblib_micro_usb_plugin(chg, vbus_rising);
 
 	power_supply_changed(chg->usb_psy);
+	/* AOSP BatteryService watches batt_psy, not usb_psy; without this
+	 * detach uevent the charging status notification stays stale.
+	 */
+	power_supply_changed(chg->batt_psy);
 	smblib_dbg(chg, PR_OEM, "IRQ: usbin-plugin %s\n",
 					vbus_rising ? "attached" : "detached");
 }
