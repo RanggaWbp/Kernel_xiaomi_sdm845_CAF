@@ -3071,17 +3071,8 @@ int smblib_get_prop_usb_online(struct smb_charger *chg,
 	}
 
 	if (get_client_vote_locked(chg->usb_icl_votable, JEITA_VOTER) == 0) {
-		union power_supply_propval pval = {0, };
-
-		/*
-		 * JEITA clears its vote on USB removal too; only report
-		 * online if the cable is physically present.
-		 */
-		rc = smblib_get_prop_usb_present(chg, &pval);
-		if (rc < 0)
-			return rc;
-		val->intval = pval.intval;
-		return 0;
+		val->intval = true;
+		return rc;
 	}
 
 	if (chg->typec_en_dis_active) {
