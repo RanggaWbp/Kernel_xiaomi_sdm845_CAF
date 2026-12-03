@@ -1266,7 +1266,7 @@ static int smb2_wireless_get_prop(struct power_supply *psy,
 		val->intval = 1;
 		break;
 	case POWER_SUPPLY_PROP_TX_ADAPTER:
-		smb2_get_prop_wireless_type
+		smb2_get_prop_wireless_type(chg, val);
 		break;
 	default:
 		return -EINVAL;
