@@ -44,8 +44,6 @@
 				__func__, ##__VA_ARGS__);	\
 	} while (0)
 
-static int bypass_charging = 0;
-
 static bool off_charge_flag;
 static void smblib_wireless_set_enable(struct smb_charger *chg, int enable);
 
@@ -2009,13 +2007,9 @@ int smblib_vbus_regulator_is_enabled(struct regulator_dev *rdev)
 int smblib_get_prop_input_suspend(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
-	if ((get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) == 1)) {
-        	val->intval = 1;
-        } else if (bypass_charging) {
-        	val->intval = 2;
-        } else {
-        	val->intval = 0;
-        }
+	val->intval
+		= (get_client_vote(chg->usb_icl_votable, USER_VOTER) == 0)
+		 || get_client_vote(chg->dc_suspend_votable, USER_VOTER);
 
 	return 0;
 }
@@ -2108,8 +2102,10 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
 	union power_supply_propval pval = {0, };
-	bool usb_online, dc_online, qnovo_en;
-	u8 stat, pt_en_cmd;
+	bool usb_online, dc_online;
+	/*bool qnovo_en;*/
+	/*u8 pt_en_cmd;*/
+	u8 stat;
 	int rc;
 
 	rc = smblib_get_prop_usb_online(chg, &pval);
@@ -2190,7 +2186,7 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 			|| pval.intval == POWER_SUPPLY_HEALTH_WARM)
 		return 0;
 
-	rc = smblib_read(chg, BATTERY_CHARGER_STATUS_7_REG, &stat);
+	/*rc = smblib_read(chg, BATTERY_CHARGER_STATUS_7_REG, &stat);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't read BATTERY_CHARGER_STATUS_7 rc=%d\n",
 				rc);
@@ -2209,9 +2205,10 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 
 	qnovo_en = (bool)(pt_en_cmd & QNOVO_PT_ENABLE_CMD_BIT);
 
-	/* ignore stat7 when qnovo is enabled */
+	 ignore stat7 when qnovo is enabled
 	if (!qnovo_en && !stat)
 		val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+	*/
 
 	return 0;
 }
@@ -2273,7 +2270,7 @@ int smblib_get_prop_batt_health(struct smb_charger *chg,
 			 * If Vbatt is within 40mV above Vfloat, then don't
 			 * treat it as overvoltage.
 			 */
-			effective_fv_uv = get_effective_result(chg->fv_votable);
+			effective_fv_uv = get_effective_result_locked(chg->fv_votable);
 			if (pval.intval >= effective_fv_uv + 40000) {
 				val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 				smblib_err(chg, "battery over-voltage vbat_fg = %duV, fv = %duV\n",
@@ -2405,16 +2402,7 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 	int rc;
 
 	/* vote 0mA when suspended */
-	if (val->intval == 1) {
-        	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 1, 0);
-        	bypass_charging = 0;
-     	} else if (val->intval == 2) {
-        	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-        	bypass_charging = 1;
-     	} else {
-        	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-        	bypass_charging = 0;
-        }
+	rc = vote(chg->usb_icl_votable, USER_VOTER, (bool)val->intval, 0);
 
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't vote to %s USB rc=%d\n",
@@ -2465,7 +2453,6 @@ int smblib_set_prop_dc_temp_level(struct smb_charger *chg,
 	union power_supply_propval dc_present;
 	union power_supply_propval batt_temp;
 	int rc;
-	int system_temp_level;
 
 	rc = smblib_get_prop_dc_present(chg, &dc_present);
 	if (rc < 0) {
@@ -2494,25 +2481,12 @@ int smblib_set_prop_dc_temp_level(struct smb_charger *chg,
 		return vote(chg->chg_disable_votable,
 			THERMAL_DAEMON_VOTER, true, 0);
 
-	if (get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) == 1) {
-		pr_info("%s bypass charging enabled",__FUNCTION__);
-        	return vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, true, 0);
-        }
-
-	system_temp_level = chg->dc_temp_level;
-
-     	if (bypass_charging) {
-        	system_temp_level = chg->dc_temp_level-2;
-        	if (system_temp_level < 0) system_temp_level = 0;
-        	pr_info("%s limited charging enabled %d",__FUNCTION__, system_temp_level);
-     	}
-
 	vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
-	if (system_temp_level == 0)
+	if (chg->dc_temp_level == 0)
 		return vote(chg->dc_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
 
 	vote(chg->dc_icl_votable, THERMAL_DAEMON_VOTER, true,
-		chg->thermal_mitigation_dc[system_temp_level]);
+		chg->thermal_mitigation_dc[chg->dc_temp_level]);
 
 	return 0;
 }
@@ -3169,38 +3143,6 @@ int smblib_get_prop_usb_current_now(struct smb_charger *chg,
 		return PTR_ERR(chg->iio.usbin_i_chan);
 
 	return iio_read_channel_processed(chg->iio.usbin_i_chan, &val->intval);
-}
-
-int smblib_get_prop_usb_port_temp(struct smb_charger *chg,
-				  union power_supply_propval *val)
-{
-	int rc = 0;
-	int temp = INT_MIN;
-
-	if (!chg->usb_port_tz_name)
-		return -ENODEV;
-
-	/* lazily get the usb port thermal zone */
-	if (!chg->usb_port_tz) {
-		chg->usb_port_tz =
-			thermal_zone_get_zone_by_name(chg->usb_port_tz_name);
-		if (IS_ERR(chg->usb_port_tz)) {
-			rc = PTR_ERR(chg->usb_port_tz);
-			pr_err("Couldn't get USB thermal zone rc=%d\n", rc);
-			return rc;
-		}
-	} else if (IS_ERR(chg->usb_port_tz))
-		return PTR_ERR(chg->usb_port_tz);
-
-	rc = thermal_zone_get_temp(chg->usb_port_tz, &temp);
-	if (rc < 0) {
-		pr_err("Couldn't get temp USB port thermal zone rc=%d\n", rc);
-		return rc;
-	}
-
-	/* power property value needs to be in deciDeg */
-	val->intval = temp / 100;
-	return 0;
 }
 
 int smblib_get_prop_charger_temp(struct smb_charger *chg,
