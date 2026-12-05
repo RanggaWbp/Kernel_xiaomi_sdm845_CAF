@@ -81,58 +81,6 @@ SCHED_FEAT(LB_MIN, false)
 SCHED_FEAT(ATTACH_AGE_LOAD, true)
 
 /*
- * Advance detach_tasks()' scan window by rotating the examined block out of
- * the way, instead of moving each rejected task there one by one.
- *
- * Both schemes give the same coverage -- a later balance pass resumes where
- * the previous one stopped -- but the per-reject move costs one list
- * operation per rejected task under rq_lock, where a block rotation costs
- * one per scan.
- *
- * Ported.  detach_tasks()' loop is 4.9's `while (!list_empty(tasks))`
- * restructured into a for-loop with a latched successor, so the scan can
- * advance past a task it has examined without moving it, and the examined
- * block is rotated once at the end of the pass instead.
- *
- * That restructuring is what bootlooped this tree twice before it worked,
- * and both crashes are worth keeping in mind:
- *
- *   v186  kernel BUG at kernel/sched/sched_avg.c:169  (WALT nr counter < 0,
- *         i.e. a task dequeued without a matching enqueue), at 1.52s
- *   v187  rb_erase+0x194 NULL deref from
- *         detach_task -> deactivate_task -> dequeue_task_fair, at 8.33s
- *         (a task dequeued twice, so rb_erase ran on an already-erased node)
- *
- * v187 fired with this feature already off, which is what located the fault
- * in the loop rather than in either feature.  The scan now guards every
- * detach with `p->se.on_rq` -- dequeue_entity() clears it on every dequeue,
- * so a task that lost it is off the rbtree -- and warns if it ever sees one.
- * That guard is the difference between this attempt and the two that failed.
- *
- * Turn off to get the upstream per-reject list_move_tail() behaviour.
- */
-SCHED_FEAT(LB_ROTATE_BLOCK, false)
-
-/*
- * Compare a migration candidate's cost against the remaining imbalance budget
- * directly, instead of halving it first.
- *
- * The upstream test lets a task through once its cost is no more than twice
- * the imbalance, so a task larger than the budget is only ever moved when
- * nothing cheaper is left.  That is the only way an over-budget task moves at
- * all here, since imbalanced_active_balance() escalates for active balancing
- * only.  Dropping the relaxation alone would therefore leave such a task
- * permanently unmovable; detach_tasks() replaces the guarantee with an
- * explicit one -- a scan that admits nothing concedes to the smallest
- * overshoot it saw.  That asks the candidates actually present, so no other
- * task's success can defer it, and it acts on the first scan that admits
- * nothing rather than once enough cheaper candidates have been exhausted.
- *
- * Turn off to get the upstream (cost / 2) comparison.
- */
-SCHED_FEAT(LB_CONCEDE_CHEAPEST, true)
-
-/*
  * Energy aware scheduling. Use platform energy model to guide scheduling
  * decisions optimizing for energy efficiency.
  */

@@ -310,11 +310,6 @@ jobs:
           # POC Selector is #included into fair.o, so fair.o is the only
           # object that proves it compiled into the image.
           test -f out/kernel/sched/fair.o || { echo 'ERROR: fair.o not built'; exit 1; }
-          # Cambyses must have really reached the image, not just be present
-          # in the source: the late_initcall banner is the only artifact in
-          # fair.o that proves the code compiled in rather than being
-          # #ifdef'd or dropped by a config dependency.
-          strings out/kernel/sched/fair.o | grep -q 'Cambyses CFS Load Balancer modification' || { echo 'ERROR: Cambyses not compiled into fair.o'; exit 1; }
           # LZ4KD: the crypto algorithm must really be built, not just =y in
           # .config, or "lz4kdr" never reaches comp_algorithm.
           test -f out/crypto/lz4kdr.o || { echo 'ERROR: lz4kdr.o not built'; exit 1; }
@@ -445,7 +440,7 @@ jobs:
             # TWRP ERROR 1 before the script runs. Dash only, no brackets.
             sed -i "s/kernel.string=.*/kernel.string=TanpaNama Kernel ${BRANCH} for ${{ matrix.device }} - ${VARIANT_UC}/" out/img/anykernel.sh
             sed -i "s|## Kernel xiaomi sdm845.*|## Kernel xiaomi sdm845 (CAF 4.9.337) by RanggaWbp|" out/img/anykernel.sh
-            sed -i "s|## Features:.*|## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Cambyses + Reflex|" out/img/anykernel.sh
+            sed -i "s|## Features:.*|## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex|" out/img/anykernel.sh
             # Same class of failure as above, caught before zipping: TWRP only
             # reports "Updater process ended with ERROR: 1" with no line number,
             # so a syntax error has to be caught here instead of in the field.
@@ -585,7 +580,6 @@ jobs:
             echo "- **BBRv3** TCP congestion control (\`bbr3\`, **active by default**, coexists with \`bbr\` v1) + **PLB** load balancing"
             echo "- **POC Selector** v2.6.3 (Piece-Of-Cake idle CPU selector, capacity-class gated so it stays inside the target's cluster on big.LITTLE)"
             echo "- **Reflex** cpufreq governor v0.4.0 (schedutil + measured fast path for rising load; **built-in, not the default** -- default is stock schedutil)"
-            echo "- **Cambyses** CFS load balancer v0.7.2 (Masahito Suzuki: migration candidates compared directly against the remaining imbalance instead of halved, and a scan that admits nothing concedes to the cheapest overshoot so balancing still makes progress; **LB_CONCEDE_CHEAPEST active, LB_ROTATE_BLOCK disabled** to fix a self-linked se.group_node corruption on detach)"
             echo
             echo "### BBRv3"
             echo "\`bbr3\` is the default congestion control in this image (\`CONFIG_DEFAULT_TCP_CONG=\"bbr3\"\`), so it is live from boot for every new connection — no sysctl needed."
