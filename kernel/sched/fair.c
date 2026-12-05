@@ -8983,8 +8983,7 @@ static int detach_tasks(struct lb_env *env)
 {
 	struct list_head *tasks = &env->src_rq->cfs_tasks;
 	struct lb_concession concession = { NULL, 0 };
-	struct list_head *resume = NULL;
-	struct task_struct *p, *nextp;
+	struct task_struct *p;
 	unsigned long load;
 	int detached = 0;
 	int orig_loop = env->loop;
@@ -9006,108 +9005,40 @@ redo:
 	 * normally.  Drop it rather than let a stale pointer steer pass 2. */
 	concession.p = NULL;
 	concession.cost = 0;
-	resume = NULL;
 
 	/*
-	 * Walk cfs_tasks from the head towards the tail.
-	 *
-	 * @nextp is latched before the body runs because a successful
-	 * detach_task() takes @p off this list.  Only @p is ever removed
-	 * here and the rq lock is held throughout, so @nextp stays valid.
-	 *
-	 * @resume tracks the first task this pass has not examined; it is
-	 * the point a later pass should restart from.
+	 * Walk cfs_tasks from the head, re-reading the head every iteration.
+	 * detach_task() -> double_lock_balance() drops the source rq lock, so
+	 * the list can change under us; a successor latched before that window
+	 * can go stale (migrated/sleeping/foreign) and relinking it corrupts
+	 * cfs_tasks and drives WALT counters negative.  Re-reading the head
+	 * reacquires a fresh, valid node each time.
 	 */
-	for (p = list_first_entry(tasks, struct task_struct, se.group_node);
-	     &p->se.group_node != tasks; p = nextp) {
-		nextp = list_next_entry(p, se.group_node);
-
-		/*
-		 * INVARIANT: in a healthy circular list list_next_entry(p) is
-		 * never p itself.  Even a single-element list yields the head
-		 * node, because that element's ->next is the list_head.
-		 *
-		 * nextp == p therefore means p->se.group_node is self-linked,
-		 * i.e. list_del_init() has already run on it while the node is
-		 * still reachable from cfs_tasks.  That is exactly the state an
-		 * unbound kworker (WQ_UNBOUND) is left in when it migrates
-		 * between runqueues without going through
-		 * detach_task()/attach_task(): its group_node is spliced out
-		 * of one cfs_tasks and never re-linked into another.
-		 *
-		 * Advancing would revisit p until loop_max, and -- worse --
-		 * leave @resume pointing at the self-linked node, so the
-		 * block rotation at the end of the pass would splice a node
-		 * that is not in the list into it and corrupt cfs_tasks.  That
-		 * corruption is what produced the BUG_ON(task_rq(p) != rq) in
-		 * attach_task() and hung this tree during early boot.
-		 *
-		 * Stop the scan instead.  A partially completed pass is
-		 * recoverable; a corrupted list is not.
-		 */
-		if (unlikely(nextp == p)) {
-			pr_warn_once("cambyses: detach_tasks() found a self-linked se.group_node in cfs_tasks, stopping scan\n"
-				"  p=%px pid=%d comm=%s cpu=%d src_cpu=%d\n",
-				p, p->pid, p->comm, task_cpu(p), env->src_cpu);
-
-			/*
-			 * Abort the whole pass, not just the scan.  @resume still holds
-			 * the value from the previous iteration, which for this very
-			 * fault is &p->se.group_node -- the self-linked node.  Rotating
-			 * from there splices a node that is not in the list into it,
-			 * which corrupts cfs_tasks and hangs the runqueue: that is the
-			 * 0.79s hard reset with no panic in the v196 log, 16ms before
-			 * the first guard of the previous build had fired at 0.81s.
-			 *
-			 * Clearing both also disarms the concession below, so nothing
-			 * is detached on the way out of a pass that has already been
-			 * shown to be walking a bad list.
-			 */
-			resume = NULL;
-			concession.p = NULL;
-			break;
-		}
-
+	while (!list_empty(tasks)) {
 		/*
 		 * We don't want to steal all, otherwise we may be treated likewise,
 		 * which could at worst lead to a livelock crash.
 		 */
-		if (env->idle != CPU_NOT_IDLE && env->src_rq->nr_running <= 1) {
-			resume = &p->se.group_node;
+		if (env->idle != CPU_NOT_IDLE && env->src_rq->nr_running <= 1)
 			break;
-		}
+
+		p = list_first_entry(tasks, struct task_struct, se.group_node);
 
 		env->loop++;
 		/* We've more or less seen every task there is, call it quits */
-		if (env->loop > env->loop_max) {
-			resume = &p->se.group_node;
+		if (env->loop > env->loop_max)
 			break;
-		}
 
 		/* take a breather every nr_migrate tasks */
 		if (env->loop > env->loop_break) {
 			env->loop_break += sched_nr_migrate_break;
 			env->flags |= LBF_NEED_BREAK;
-			resume = &p->se.group_node;
 			break;
 		}
-
-		/*
-		 * From here on @p counts as examined, whatever the outcome:
-		 * a later pass resumes past it rather than looking again.
-		 */
-		resume = &nextp->se.group_node;
 
 		if (!can_migrate_task(p, env))
 			goto next;
 
-		/*
-		 * Depending of the number of CPUs and tasks and the
-		 * cgroup hierarchy, task_h_load() can return a null
-		 * value. Make sure that env->imbalance decreases
-		 * otherwise detach_tasks() will stop only after
-		 * detaching up to loop_max tasks.
-		 */
 		load = max_t(unsigned long, task_h_load(p), 1);
 
 		if (sched_feat(LB_MIN) && load < 16 && !env->sd->nr_balance_failed)
@@ -9125,99 +9056,9 @@ redo:
 		 * tree's own (load / 2) > env->imbalance test.
 		 */
 		if (((cpu_rq(env->src_cpu)->nr_running > 2) ||
-			(env->flags & LBF_IGNORE_BIG_TASKS)) &&
-			!lb_cost_fits(env, &concession, p, load))
+		     (env->flags & LBF_IGNORE_BIG_TASKS)) &&
+		    !lb_cost_fits(env, &concession, p, load))
 			goto next;
-
-		/*
-		 * detach_task() -> deactivate_task() -> dequeue_task_fair()
-		 * -> dequeue_entity() -> __dequeue_entity() -> rb_erase() is
-		 * unconditional, and rb_erase() on a node that is already off
-		 * the rbtree dereferences NULL.  se.on_rq is exactly the
-		 * filter: dequeue_entity() clears it on every dequeue, so a
-		 * task still carrying it is still on the tree.
-		 *
-		 * This must never fire.  If it does, the scan walked onto a
-		 * task that was already detached, and the warning is the only
-		 * way to see it without a debugger.
-		 */
-		if (unlikely(!p->se.on_rq)) {
-			/*
-			 * DIAGNOSTIC.  This must never fire.  Dump enough to say
-			 * where the task came from: if it is on env->tasks it was
-			 * detached by this very pass, and if it is on neither list
-			 * then it belongs to another runqueue entirely.
-			 */
-			struct task_struct *q;
-			bool on_env_tasks = false;
-
-			list_for_each_entry(q, &env->tasks, se.group_node) {
-				if (q == p) {
-					on_env_tasks = true;
-					break;
-				}
-			}
-
-			pr_warn("cambyses: detach_tasks() reached an already-dequeued task\n"
-				"  p=%px pid=%d comm=%s cpu=%d se.on_rq=%d\n"
-				"  on env->tasks=%d detached=%d env->imbalance=%ld\n"
-				"  src_cpu=%d dst_cpu=%d same_rq=%d loop=%u loop_max=%u\n",
-				p, p->pid, p->comm, task_cpu(p), p->se.on_rq,
-				on_env_tasks, detached, env->imbalance,
-				env->src_cpu, env->dst_cpu,
-				env->src_rq == env->dst_rq, env->loop, env->loop_max);
-
-			/*
-			 * Stop, do not skip.  Continuing the scan on a list that has
-			 * just been shown to contain a dequeued task is what corrupts
-			 * WALT: detach_task() runs deactivate_task() before
-			 * set_task_cpu(), so for any further task whose task_cpu() has
-			 * drifted from src_cpu, dequeue_task_fair() decrements src_rq's
-			 * cumulative_runnable_avg for a task that was enqueued
-			 * elsewhere, and dec_rq_walt_stats() BUG_ONs.  A partially
-			 * completed pass is recoverable; a negative WALT counter is not.
-			 *
-			 * Abort the pass rather than merely ending the scan: @resume
-			 * points at @nextp, and on a list already known to be wrong the
-			 * successor is just as likely to be broken, so rotating from it
-			 * would corrupt cfs_tasks.  Clearing both disarms the
-			 * concession too.
-			 */
-			resume = NULL;
-			concession.p = NULL;
-			break;
-		}
-
-		/*
-		 * A task whose task_cpu() is not env->src_cpu does not belong to
-		 * the runqueue being scanned, whatever cfs_tasks says.
-		 *
-		 * Unbound kworkers (WQ_UNBOUND) migrate between runqueues
-		 * without going through detach_task()/attach_task(), so their
-		 * se.group_node can be left linked into a cfs_tasks list long
-		 * after the task has moved on.  Walking onto one of those and
-		 * calling detach_task() would run dequeue_task_fair() against a
-		 * cfs_rq the task is no longer on, splice its group_node out of
-		 * the wrong list, and leave the real list corrupted -- which is
-		 * what hung this tree at 4.47s during early boot.
-		 *
-		 * Rejecting here is what upstream's can_migrate_task() is
-		 * supposed to guarantee, so this is a safety net rather than new
-		 * policy: the task is skipped, and the scan carries on.
-		 */
-		if (unlikely(task_cpu(p) != env->src_cpu)) {
-			pr_warn_once("cambyses: detach_tasks() found a task on cfs_tasks that is not on src_cpu\n"
-				"  p=%px pid=%d comm=%s cpu=%d src_cpu=%d\n",
-				p, p->pid, p->comm, task_cpu(p), env->src_cpu);
-
-			/*
-			 * Same reasoning as the se.on_rq guard above: abort the pass,
-			 * and clear @resume so the rotation is disarmed with it.
-			 */
-			resume = NULL;
-			concession.p = NULL;
-			break;
-		}
 
 		detach_task(p, env);
 		list_add(&p->se.group_node, &env->tasks);
@@ -9245,14 +9086,8 @@ redo:
 
 		continue;
 next:
-	/* With LB_ROTATE_BLOCK the reject leaves @p where it is and the
-	 * scan advances past it via @nextp; the examined block is moved
-	 * once at the end of the pass instead.  With it off, keep this
-	 * tree's own per-reject move to the tail -- 6.12 moves to the
-	 * head because it walks the other way round. */
-	if (!sched_feat(LB_ROTATE_BLOCK))
 		list_move_tail(&p->se.group_node, tasks);
-}
+	}
 
 	/*
 	 * Qualcomm's retry, unchanged and deliberately first: it fires only on
@@ -9274,18 +9109,6 @@ next:
 	 * standing.  There is a single cost metric here (task_h_load), and no
 	 * other way out for a task larger than the imbalance, so dropping the
 	 * budget relaxation alone would leave it permanently unmovable.
-	 *
-	 * This is the whole reason LB_CONCEDE_CHEAPEST can drop the upstream
-	 * relaxation.  Both exist to guarantee progress; this one asks the
-	 * candidates present rather than a domain counter that other tasks'
-	 * successes keep resetting, and it acts on the first scan that admits
-	 * nothing instead of once enough failures have been recorded.
-	 *
-	 * LBF_MOVED makes it fire at most once per balance operation.  The
-	 * source cannot have been emptied meanwhile: the entry check above
-	 * runs on every call and rejects nr_running <= 1, and no task has been
-	 * detached since.  Done before the rotation below because it takes a
-	 * node off the list that the rotation would otherwise anchor on.
 	 */
 	if (concession.p && !(env->flags & LBF_MOVED)) {
 		/*
@@ -9308,60 +9131,6 @@ next:
 		}
 	}
 
-	/*
-	 * Advance the scan window as a block.
-	 *
-	 * @resume is the first task this pass did not examine, so making it
-	 * the new head is the same as moving every task ahead of it -- the
-	 * examined block -- to the tail, which is precisely what the
-	 * per-reject list_move_tail() above accumulates one task at a time.
-	 * The examined block keeps its relative order either way, so the two
-	 * schemes agree on which task the next pass starts from.
-	 *
-	 * Two cases need no rotation and the guards below cover both: the
-	 * walk reached the head (@resume is the list itself, everything was
-	 * examined), or @resume is the last node, where rotating would only
-	 * shuffle a block that a later pass would reach anyway.
-	 */
-	if (sched_feat(LB_ROTATE_BLOCK) && resume &&
-	    resume != tasks && resume->next != tasks) {
-		/*
-		 * @resume must be a node of @tasks before it is used as a rotation
-		 * pivot.  list_rotate_to_front() rewires resume->prev and
-		 * resume->next without checking which list they belong to, so a pivot
-		 * that has since been detached -- its node self-linked, or linked into
-		 * env->tasks -- splices env->tasks into cfs_tasks and leaves
-		 * already-dequeued tasks reachable from the next scan.
-		 *
-		 * That is exactly the state the guards keep finding: kdevtmpfs,
-		 * kworker and swapper sitting in cfs_tasks with se.on_rq == 0 while
-		 * detached == 0 in every single firing, and it is what eventually
-		 * reaches attach_task()'s BUG_ON(task_rq(p) != rq) -- a task detached
-		 * against one runqueue and enqueued against another.
-		 *
-		 * I previously argued @resume could not go stale and was wrong seven
-		 * times over, so it is now checked rather than assumed.  The walk is
-		 * over this runqueue's cfs_tasks and runs once per detach_tasks()
-		 * call, which is negligible next to the balancing it guards.  Not
-		 * finding @resume means the list is not what this pass assumed, and
-		 * the correct response is to leave it alone: a skipped rotation costs
-		 * one extra scan, a bad one corrupts the list.
-		 */
-		struct list_head *n;
-
-		list_for_each(n, tasks) {
-			if (n == resume) {
-				list_rotate_to_front(resume, tasks);
-				break;
-			}
-		}
-	}
-
-	/*
-	 * Right now, this is one of only two places we collect this stat
-	 * so we can safely collect detach_one_task() stats here rather
-	 * than inside detach_one_task().
-	 */
 	schedstat_add(env->sd->lb_gained[env->idle], detached);
 
 	return detached;
@@ -12841,3 +12610,4 @@ void check_for_migration(struct rq *rq, struct task_struct *p)
 }
 
 #endif /* CONFIG_SCHED_WALT */
+
