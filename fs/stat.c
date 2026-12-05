@@ -89,7 +89,12 @@ int vfs_getattr_nosec(struct path *path, struct kstat *stat)
 	{
 		bool is_fuse = false;
 
-		if (susfs_is_inode_sus_kstat(inode, &is_fuse))
+		/* Upstream SUSFS gates the kstat spoof on the caller being an
+		 * app uid (>= 10000), so system/root callers never get a spoofed
+		 * stat.  Local 4.9 had the mask computed for every caller; restore
+		 * the upstream gate. */
+		if (susfs_is_current_app_uid() &&
+		    susfs_is_inode_sus_kstat(inode, &is_fuse))
 			susfs_mask = is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;
 	}
 #endif
