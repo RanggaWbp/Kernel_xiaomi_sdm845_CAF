@@ -2,12 +2,11 @@
 #define KSU_SUSFS_DEF_H
 
 #include <linux/bits.h>
+#include <linux/bitops.h>
 #include <linux/bitmap.h>
 #include <linux/string.h>
 #include <linux/version.h> // We need check kernel version.
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
 #include <linux/cred.h>
-#endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 7, 0)
 #define d_in_lookup(dentry) (0)
@@ -152,7 +151,7 @@ typedef const struct qstr *susfs_fname_t;
 #define susfs_fname_arg(f) ((f)->name)
 #else
 typedef const unsigned char *susfs_fname_t;
-#define susfs_fname_len(f) (strlen(f))
+#define susfs_fname_len(f) (strlen((const char *)(f)))
 #define susfs_fname_arg(f) (f)
 #endif
 
