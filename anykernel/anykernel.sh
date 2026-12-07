@@ -2,7 +2,7 @@
 ## osm0sis @ xda-developers
 ## Kernel xiaomi sdm845 (CAF 4.9.337) by RanggaWbp
 ##
-## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex
+## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex + VPNHide
 ### AnyKernel properties
 # NOTE: only the key=value lines above this point are read as properties, and
 # they are read lowercase by update-binary's file_getprop. The shell variables
@@ -124,6 +124,7 @@ ui_print " BBG          baseband memory guard"
 ui_print " DroidSpaces  app sandbox containers"
 ui_print " ReKernel     tombstone netlink server"
 ui_print " NTSYNC       nt sync driver"
+ui_print " VPNHide      per-UID VPN hiding"
 ui_print "--------------------------------------------------------"
 # Reflex is built-in but NOT the default governor; stock schedutil is the
 # default (CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL). ADIOS is a kernel default

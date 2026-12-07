@@ -104,15 +104,12 @@ jobs:
       - name: Apply 4.9 backport patches
         run: |
           set -eu
-          apply_if_needed() {
-            p="$1"; d="${2:-.}"
-            if git -C "$d" apply --check -R "$p" 2>/dev/null; then
-              echo "already applied: $p"
-            else
-              git -C "$d" apply -v "$p"
-            fi
-          }
-          apply_if_needed patches/backport/0002-rekernel-linux-4.9-cgroup-task-frozen.patch .
+          # ReKernel backport 0002 (frozen_task_group) is obsolete: the
+          # 10-file ReKernel layout (62c18653) moved the freeze predicate into
+          # drivers/net/rekernel/rekernel_internal.h with auto-detection of
+          # cgroup_task_frozen / cgroup_task_freeze via Makefile ccflags.
+          # The old include/net/rekernel.h target no longer exists, so this
+          # patch would never apply. Nothing else needs a backport before build.
 
       - name: Fetch toolchains
         run: |
@@ -440,7 +437,7 @@ jobs:
             # TWRP ERROR 1 before the script runs. Dash only, no brackets.
             sed -i "s/kernel.string=.*/kernel.string=TanpaNama Kernel ${BRANCH} for ${{ matrix.device }} - ${VARIANT_UC}/" out/img/anykernel.sh
             sed -i "s|## Kernel xiaomi sdm845.*|## Kernel xiaomi sdm845 (CAF 4.9.337) by RanggaWbp|" out/img/anykernel.sh
-            sed -i "s|## Features:.*|## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex|" out/img/anykernel.sh
+            sed -i "s|## Features:.*|## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex + VPNHide|" out/img/anykernel.sh
             # Same class of failure as above, caught before zipping: TWRP only
             # reports "Updater process ended with ERROR: 1" with no line number,
             # so a syntax error has to be caught here instead of in the field.

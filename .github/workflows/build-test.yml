@@ -82,6 +82,13 @@ jobs:
     name: Test build (${{ inputs.device }})
     runs-on: ubuntu-22.04
     steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          lfs: false
+
       - name: Resolve selected device
         run: |
           set -eu
@@ -110,13 +117,6 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "device=$DEVICE model=$MODEL defconfig=$DEFCONFIG variants=$VARIANTS"
 
-      - name: Checkout (with submodules)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: recursive
-          lfs: false
-
       - name: Install build deps
         run: |
           sudo -S -p '' apt-get update
@@ -131,15 +131,12 @@ jobs:
       - name: Apply 4.9 backport patches
         run: |
           set -eu
-          apply_if_needed() {
-            p="$1"; d="${2:-.}"
-            if git -C "$d" apply --check -R "$p" 2>/dev/null; then
-              echo "already applied: $p"
-            else
-              git -C "$d" apply -v "$p"
-            fi
-          }
-          apply_if_needed patches/backport/0002-rekernel-linux-4.9-cgroup-task-frozen.patch .
+          # ReKernel backport 0002 (frozen_task_group) is obsolete: the
+          # 10-file ReKernel layout (62c18653) moved the freeze predicate into
+          # drivers/net/rekernel/rekernel_internal.h with auto-detection of
+          # cgroup_task_frozen / cgroup_task_freeze via Makefile ccflags.
+          # The old include/net/rekernel.h target no longer exists, so this
+          # patch would never apply. Nothing else needs a backport before build.
 
       - name: Fetch toolchains
         run: |
