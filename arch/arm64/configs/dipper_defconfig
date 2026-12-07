@@ -705,6 +705,9 @@ CONFIG_BBG=y
 
 # --- Re:Kernel (Sakion) -----------------------------------------------------
 CONFIG_REKERNEL=y
+CONFIG_REKERNEL_GENL=y
+CONFIG_REKERNEL_LEGACY_NETLINK=y
+CONFIG_REKERNEL_NETWORK=y
 # CONFIG_REKERNEL_DEBUG is not set
 
 # arch/arm64/Kconfig declares LITTLE_CPU_MASK and BIG_CPU_MASK as `int` with
