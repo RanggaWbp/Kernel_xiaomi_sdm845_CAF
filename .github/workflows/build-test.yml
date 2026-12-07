@@ -1,0 +1,527 @@
+name: BakaSU Test (single device)
+
+# Test-only twin of build.yml: builds ONE device chosen at dispatch time,
+# uploads only a workflow artifact (flashable AnyKernel3 zip), and never
+# publishes a GitHub Release. Manual trigger only - no push trigger, so a
+# normal push does not burn runner minutes on a test build.
+# The build job itself is copied verbatim from build.yml (same toolchain,
+# same config gates), with the matrix replaced by the selected device.
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Device to build (single)"
+        required: true
+        type: choice
+        default: polaris
+        options:
+          - beryllium
+          - dipper
+          - equuleus
+          - perseus
+          - polaris
+          - ursa
+      variant:
+        description: "DTB variant (all = nse + se + dynamic; image is identical, only the DTB fstab differs)"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - nse
+          - se
+          - dynamic
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bakasu-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLANG_VERSION: 14.0.6-20261022-release
+  CLANG_TARBALL: Clang-14.0.6-20261022.tar.gz
+  CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz
+  AK3_SOURCE: https://github.com/osm0sis/AnyKernel3.git
+  # AnyKernel3 is pinned to an exact commit, NOT cloned at HEAD.
+  #
+  # It has no releases or tags, so "clone --depth 1" silently means
+  # "whatever master happens to be today", and the flash toolchain then
+  # changes without anyone touching this repo.  That already happened
+  # once: upstream bb45b02 (2026-10-27 01:14 UTC) rewrote split_boot()'s
+  # exit-code handling as `[ $? == 1 ] && splitfail=1;`, and because a
+  # failing `[` test leaves $? == 1, the next line's
+  # `if [ $? != 0 -o "$splitfail" ]` read that leftover 1 and aborted
+  # with "Splitting image failed. Aborting..." on EVERY flash, including
+  # a successful unpack.  v199 shipped it; v198, built hours earlier,
+  # did not.
+  #
+  # c072981 is the last commit before that change, and is the exact
+  # toolchain v198 was built and flashed with.
+  #
+  # The gate further down asserts the safe form is still present, so
+  # unpinning cannot reintroduce this silently.
+  AK3_COMMIT: c072981
+  KERNEL_ARCH: arm64
+  # clang is the actual compiler; ZyCromerZ Clang bundles its own GNU
+  # binutils (aarch64-linux-gnu-* and arm-linux-gnueabi-*) for ld/ar/nm
+  # and the 32-bit vDSO, so no separate AOSP GCC prebuilt is needed.
+  # Without CC set, kbuild looks for a gcc driver that is not shipped and
+  # dies with "aarch64-linux-gnu-gcc: No such file or directory".
+  # CLANG_TRIPLE must be the GNU triple, not a bare one.
+  CC: ${{ github.workspace }}/tc/zyc-clang/bin/clang
+  CLANG_TRIPLE: aarch64-linux-gnu-
+  REPO: ${{ github.repository }}
+  BRANCH: ${{ github.ref_name }}
+  RUN_ID: ${{ github.run_number }}
+
+jobs:
+  build:
+    name: Test build (${{ inputs.device }})
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Resolve selected device
+        run: |
+          set -eu
+          DEVICE="${{ inputs.device }}"
+          case "$DEVICE" in
+            beryllium) MODEL="POCOPHONE F1"; DEFCONFIG="beryllium_defconfig" ;;
+            dipper) MODEL="Xiaomi Mi 8"; DEFCONFIG="dipper_defconfig" ;;
+            equuleus) MODEL="Xiaomi Mi 8 Pro (UD)"; DEFCONFIG="equuleus_defconfig" ;;
+            perseus) MODEL="Xiaomi MIX 3"; DEFCONFIG="perseus_defconfig" ;;
+            polaris) MODEL="Xiaomi MIX 2S"; DEFCONFIG="polaris_defconfig" ;;
+            ursa) MODEL="Xiaomi Mi 8 Explorer Edition"; DEFCONFIG="ursa_defconfig" ;;
+            *) echo "::error::unknown device: $DEVICE"; exit 1 ;;
+          esac
+          test -f "arch/arm64/configs/$DEFCONFIG" || { echo "::error::defconfig missing: $DEFCONFIG"; exit 1; }
+          VARIANT_INPUT="${{ inputs.variant }}"
+          if [ "$VARIANT_INPUT" = "all" ]; then
+            VARIANTS="nse se dynamic"
+          else
+            VARIANTS="$VARIANT_INPUT"
+          fi
+          {
+            echo "DEVICE=$DEVICE"
+            echo "MODEL=$MODEL"
+            echo "DEFCONFIG=$DEFCONFIG"
+            echo "VARIANTS=$VARIANTS"
+          } >> "$GITHUB_ENV"
+          echo "device=$DEVICE model=$MODEL defconfig=$DEFCONFIG variants=$VARIANTS"
+
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          lfs: false
+
+      - name: Install build deps
+        run: |
+          sudo -S -p '' apt-get update
+          sudo -S -p '' apt-get install -y bc bison build-essential ccache cpio curl flex \
+            git libssl-dev libelf-dev libxml2 make python3 rsync zip zstd
+
+      - name: Free disk space
+        run: |
+          sudo -S -p '' rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
+
+      - name: Apply 4.9 backport patches
+        run: |
+          set -eu
+          apply_if_needed() {
+            p="$1"; d="${2:-.}"
+            if git -C "$d" apply --check -R "$p" 2>/dev/null; then
+              echo "already applied: $p"
+            else
+              git -C "$d" apply -v "$p"
+            fi
+          }
+          apply_if_needed patches/backport/0002-rekernel-linux-4.9-cgroup-task-frozen.patch .
+
+      - name: Fetch toolchains
+        run: |
+          set -eu
+          # ZyCromerZ Clang: single tarball bundles clang + GNU binutils
+          # (aarch64-linux-gnu-* and arm-linux-gnueabi-*). Flat layout, so it
+          # extracts straight into tc/zyc-clang/.
+          if [ ! -x "tc/zyc-clang/bin/clang" ]; then
+            mkdir -p tc/zyc-clang
+            curl -fL --retry 3 -o /tmp/zyc-clang.tar.gz "$CLANG_URL"
+            tar -xzf /tmp/zyc-clang.tar.gz -C tc/zyc-clang
+            rm -f /tmp/zyc-clang.tar.gz
+          fi
+          # The binutils bin dir must be on PATH. arch/arm64/Makefile derives
+          # GCC_TOOLCHAIN{,_32}_DIR with `which $(CROSS_COMPILE_ARM32)ld`; if
+          # it is not found, CLANG_PREFIX32 stays empty and clang's
+          # -no-integrated-as falls back to the wrong assembler, which rejects
+          # the GNU '-EL' flag. Put bin on PATH for every later step.
+          echo "$PWD/tc/zyc-clang/bin" >> "$GITHUB_PATH"
+
+      - name: Cache toolchains
+        uses: actions/cache@v4
+        with:
+          path: tc/
+          key: toolchains-${{ runner.os }}-${{ env.CLANG_VERSION }}
+          restore-keys: |
+            toolchains-${{ runner.os }}-
+
+      - name: Prepare kernel source
+        run: |
+          # Submodules are already initialized by actions/checkout
+          # (submodules: recursive). Do NOT rm -rf .git/modules here: it
+          # orphans every submodule gitfile and breaks this update step.
+          git submodule update --init --recursive
+          # Ensure we're on the right branch for patches
+          git checkout "$BRANCH" || git checkout -b "$BRANCH"
+          # Pull latest changes for current branch
+          git pull origin "$BRANCH" --ff-only || true
+
+      - name: Apply ReKernel patches
+        run: |
+          set -eu
+          apply_if_needed() {
+            p="$1"; d="${2:-.}"
+            if git -C "$d" apply --check -R "$p" 2>/dev/null; then
+              echo "already applied: $p"
+            else
+              git -C "$d" apply -v "$p"
+            fi
+          }
+          if [ -d "ReKernel" ]; then
+            echo "Applying ReKernel patches..."
+            for patch in ReKernel/patches/*.patch; do
+              apply_if_needed "$patch" .
+            done
+          else
+            echo "ReKernel submodule not found, skipping patches"
+          fi
+
+      - name: Prepare output directories
+        run: |
+          mkdir -p out/{Image.gz,Image.gz-dtb,img}
+          mkdir -p artifacts/{zip,logs}
+
+      - name: Configure kernel
+        run: |
+          make ARCH=$KERNEL_ARCH CC="$PWD/tc/zyc-clang/bin/clang" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE="$PWD/tc/zyc-clang/bin/aarch64-linux-gnu-" CROSS_COMPILE_ARM32="$PWD/tc/zyc-clang/bin/arm-linux-gnueabi-" O=out $DEFCONFIG
+          # Enable extra configs for better Android compatibility
+          sed -i 's/# CONFIG_LOCALVERSION_AUTO is not set/CONFIG_LOCALVERSION_AUTO=y/' out/.config
+          sed -i 's/# CONFIG_LOCALVERSION is not set/CONFIG_LOCALVERSION="-bakasu-susfs"/' out/.config
+          # Re-resolve the checked-in device config before validation.
+          make ARCH=$KERNEL_ARCH CC="$PWD/tc/zyc-clang/bin/clang" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE="$PWD/tc/zyc-clang/bin/aarch64-linux-gnu-" CROSS_COMPILE_ARM32="$PWD/tc/zyc-clang/bin/arm-linux-gnueabi-" O=out olddefconfig
+          # Ensure key features are enabled
+          grep -q 'CONFIG_KSU=y' out/.config || echo 'CONFIG_KSU=y' >> out/.config
+          grep -q 'CONFIG_SUSFS=y' out/.config || echo 'CONFIG_SUSFS=y' >> out/.config
+          grep -q 'CONFIG_NO_MOUNT=y' out/.config || echo 'CONFIG_NO_MOUNT=y' >> out/.config
+          grep -q 'CONFIG_NTSYNC=y' out/.config || echo 'CONFIG_NTSYNC=y' >> out/.config
+          grep -q 'CONFIG_SCHED_BORE=y' out/.config || echo 'CONFIG_SCHED_BORE=y' >> out/.config
+          grep -q 'CONFIG_IOSCHED_ADIOS=y' out/.config || echo 'CONFIG_IOSCHED_ADIOS=y' >> out/.config
+          grep -q 'CONFIG_LRU_GEN=y' out/.config || echo 'CONFIG_LRU_GEN=y' >> out/.config
+          grep -q 'CONFIG_CRYPTO_LZ4=y' out/.config || echo 'CONFIG_CRYPTO_LZ4=y' >> out/.config
+          # LZ4KD is built in so the "lz4kdr" crypto algorithm is registered
+          # and shows up in /sys/block/zram0/comp_algorithm. It is NOT the
+          # default compressor -- LZ4 stays default, LZ4KD is selected by
+          # hand from Franco Kernel Manager.
+          grep -q 'CONFIG_CRYPTO_LZ4KDR=y' out/.config || echo 'CONFIG_CRYPTO_LZ4KDR=y' >> out/.config
+          # LE9UO is ratio-based protection (ANON_MIN_RATIO / CLEAN_MIN_RATIO /
+          # CLEAN_LOW_RATIO), not a knob that can be left off: without the
+          # symbols the sysctls it documents never exist and the protection
+          # is silently absent.
+          grep -q 'CONFIG_ANON_MIN_RATIO=y' out/.config || echo 'CONFIG_ANON_MIN_RATIO=y' >> out/.config
+          # BBRv3 must be BUILT IN (=y, not =m): the AK3 zip ships only
+          # Image.gz-dtb, so a .ko would never reach the device. TCP_CONG_BBR3
+          # lives inside `if TCP_CONG_ADVANCED`, so that must be on too.
+          grep -q 'CONFIG_TCP_CONG_ADVANCED=y' out/.config || echo 'CONFIG_TCP_CONG_ADVANCED=y' >> out/.config
+          grep -q 'CONFIG_TCP_CONG_BBR3=y' out/.config || echo 'CONFIG_TCP_CONG_BBR3=y' >> out/.config
+          # Make bbr3 the system-wide default CC (CONFIG_DEFAULT_TCP_CONG
+          # derives from the DEFAULT_* choice, so without this the image ships
+          # bbr3 compiled-in but still running cubic).
+          grep -q 'CONFIG_DEFAULT_BBR3=y' out/.config || echo 'CONFIG_DEFAULT_BBR3=y' >> out/.config
+          # WireGuard must be BUILT IN (=y, not =m): the AK3 zip ships only
+          # Image.gz-dtb, so a .ko would never reach the device.
+          grep -q 'CONFIG_WIREGUARD=y' out/.config || echo 'CONFIG_WIREGUARD=y' >> out/.config
+
+      - name: Validate critical config symbols
+        run: |
+          set -eu
+          echo "Validating kernel configuration..."
+          # Check for symbols that must be present
+          failures=0
+          check_symbol() {
+            local sym="$1"
+            local val="$2"
+            if ! grep -q "^${sym}=${val}$" out/.config; then
+              echo "ERROR: ${sym}=${val} not found in config"
+              failures=$((failures + 1))
+            else
+              echo "OK: ${sym}=${val}"
+            fi
+          }
+          check_symbol "CONFIG_EROFS_FS" "y"
+          check_symbol "CONFIG_EROFS_FS_XATTR" "y"
+          check_symbol "CONFIG_EROFS_FS_POSIX_ACL" "y"
+          check_symbol "CONFIG_EROFS_FS_SECURITY" "y"
+          check_symbol "CONFIG_EROFS_FS_ZIP" "y"
+          check_symbol "CONFIG_ARM64" "y"
+          check_symbol "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE" "y"
+          check_symbol "CONFIG_DEBUG_INFO" "y"
+          check_symbol "CONFIG_INITRAMFS_SOURCE" '""'
+          check_symbol "CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE" "y"
+          check_symbol "CONFIG_NTSYNC" "y"
+          check_symbol "CONFIG_LRU_GEN" "y"
+          check_symbol "CONFIG_CRYPTO_LZ4" "y"
+          check_symbol "CONFIG_LZ4_COMPRESS" "y"
+          check_symbol "CONFIG_LZ4_DECOMPRESS" "y"
+          check_symbol "CONFIG_CRYPTO_LZ4KDR" "y"
+          check_symbol "CONFIG_LZ4KDR_COMPRESS" "y"
+          check_symbol "CONFIG_LZ4KDR_DECOMPRESS" "y"
+          check_symbol "CONFIG_ANON_MIN_RATIO" "y"
+          check_symbol "CONFIG_ZRAM" "y"
+          check_symbol "CONFIG_WIREGUARD" "y"
+          check_symbol "CONFIG_TCP_CONG_ADVANCED" "y"
+          check_symbol "CONFIG_TCP_CONG_BBR3" "y"
+          check_symbol "CONFIG_DEFAULT_BBR3" "y"
+          check_symbol "CONFIG_DEFAULT_TCP_CONG" '"bbr3"'
+          # Backported scheduler / cpufreq features: a symbol silently dropped
+          # by a Kconfig dependency miss still leaves =y in .config, so the
+          # object check below is what proves it actually compiled in.
+          check_symbol "CONFIG_SCHED_POC_SELECTOR" "y"
+          check_symbol "CONFIG_CPU_FREQ_GOV_REFLEX" "y"
+          check_symbol "CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL" "y"
+          # ADIOS must be the *default* scheduler, not merely built: without
+          # CONFIG_DEFAULT_ADIOS the "Default I/O scheduler" choice still
+          # resolves to CFQ and adios-iosched.o is dead code in the image.
+          check_symbol "CONFIG_IOSCHED_ADIOS" "y"
+          check_symbol "CONFIG_DEFAULT_ADIOS" "y"
+          if [ $failures -gt 0 ]; then
+            echo "Config validation failed with $failures errors"
+            exit 1
+          fi
+          echo "Config validation passed"
+
+      - name: Build kernel Image.gz
+        run: |
+          set -o pipefail
+          # BakaSU preinit: a static nolibc runner (kernel/preinit/runner) that
+          # preinit/blob.S .incbins into .init.rodata. It is swapped in for the
+          # first "/system/bin/init selinux_setup" execve of PID 1, letting
+          # KernelSU act before SELinux locks down. Android 10+ init runs
+          # selinux_setup without a separate execve, so without preinit the
+          # KernelSU init hook can't intercept and the boot path differs.
+          # The upstream preinit_runner.mk builds the runner with the host
+          # clang (no --target), which on this 4.9 CAF tree produces an
+          # x86_64 object the aarch64 linker rejects:
+          #   aarch64-linux-android-ld: drivers/kernelsu/preinit/runner.elf.o:
+          #       Relocations in generic ELF (EM: 62)
+          #   blob.S:10: Error: file not found: .../out/drivers/kernelsu/preinit/runner.elf
+          # We force --target=aarch64-linux-gnu (sed below) so the runner builds
+          # and links for arm64 and preinit is enabled. headers_install runs
+          # automatically once we stop shadowing out/usr/include with a file.
+          sed -i 's|-ffreestanding|--target=aarch64-linux-gnu -ffreestanding|' BakaSU/kernel/tools/code_generation/preinit_runner/preinit_runner.mk
+          # Capture build stdout: BakaSU kernel/Kbuild prints its own version
+          # banner via $(info ...). Grep that instead of recomputing from the
+          # submodule, so Kbuild stays the single source of truth.
+          make -j$(nproc) ARCH=$KERNEL_ARCH CC="$PWD/tc/zyc-clang/bin/clang" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE="$PWD/tc/zyc-clang/bin/aarch64-linux-gnu-" CROSS_COMPILE_ARM32="$PWD/tc/zyc-clang/bin/arm-linux-gnueabi-" O=out Image.gz 2>&1 | tee build-$DEVICE.log
+          cp out/arch/arm64/boot/Image.gz out/Image.gz/
+          # Prove the preinit runner built and linked into the image. The
+          # The "preinit: runner staged" line is emitted at runtime by
+          # ksu_preinit_init(), not at build time, so we assert on the artifacts
+          # themselves (runner.elf + blob.o) instead of grepping the build log.
+          test -f out/drivers/kernelsu/preinit/runner.elf || { echo 'ERROR: preinit runner.elf missing'; exit 1; }
+          test -f out/drivers/kernelsu/preinit/blob.o || { echo 'ERROR: preinit blob.o missing'; exit 1; }
+          # ntsync must be built in, not silently dropped by Kconfig deps
+          test -f out/drivers/misc/ntsync.o || { echo 'ERROR: ntsync.o not built'; exit 1; }
+          # POC Selector is #included into fair.o, so fair.o is the only
+          # object that proves it compiled into the image.
+          test -f out/kernel/sched/fair.o || { echo 'ERROR: fair.o not built'; exit 1; }
+          # LZ4KD: the crypto algorithm must really be built, not just =y in
+          # .config, or "lz4kdr" never reaches comp_algorithm.
+          test -f out/crypto/lz4kdr.o || { echo 'ERROR: lz4kdr.o not built'; exit 1; }
+          # All three VM patches land in mm/vmscan.c, which is now the single
+          # most exposed file in the tree: =y in .config with the code #ifdef'd
+          # out leaves the sysctls absent and raises no error anywhere. Prove
+          # the object exists, then prove each patch's identity is inside it
+          # rather than trusting the config line.
+          test -f out/mm/vmscan.o || { echo 'ERROR: vmscan.o not built'; exit 1; }
+          strings out/mm/vmscan.o | grep -q 'anon_min_ratio' || { echo 'ERROR: le9uo not compiled into vmscan.o'; exit 1; }
+          # ADIOS must be the built-in default scheduler: IOSCHED_ADIOS can be
+          # =y while DEFAULT_ADIOS is unset (choice default is CFQ), which
+          # compiles adios-iosched.o but never selects it at boot.
+          test -f out/block/adios-iosched.o || { echo 'ERROR: adios-iosched.o not built'; exit 1; }
+          # Reflex must be built in, not a module: the AK3 zip ships only
+          # Image.gz-dtb, so a .ko would never reach the device.
+          test -f out/drivers/cpufreq/cpufreq_reflex.o || { echo 'ERROR: cpufreq_reflex.o not built'; exit 1; }
+          test ! -f out/drivers/cpufreq/cpufreq_reflex.ko || { echo 'ERROR: reflex built as a module, would never be flashed'; exit 1; }
+          # BBRv3 must have really compiled into the image, not just been set
+          # in .config: TCP_CONG_BBR3 hides behind TCP_CONG_ADVANCED, and a
+          # dependency miss leaves =y in .config with no object.
+          test -f out/net/ipv4/tcp_bbr3.o || { echo 'ERROR: tcp_bbr3.o not built'; exit 1; }
+          test -f out/net/ipv4/tcp_plb.o || { echo 'ERROR: tcp_plb.o not built'; exit 1; }
+          # The built-in tcp_bbr3.o must be inside net/built-in.o; a stray .ko
+          # would never be flashed (AK3 ships only Image.gz-dtb).
+          test ! -f out/net/ipv4/tcp_bbr3.ko || { echo 'ERROR: tcp_bbr3 built as a module, would never be flashed'; exit 1; }
+          # WireGuard must be built in, not a module: the AK3 zip ships only
+          # Image.gz-dtb, so a .ko would never reach the device. This is a
+          # hard gate on the object files actually being produced.
+          for obj in out/net/wireguard/main.o \
+                     out/net/wireguard/noise.o \
+                     out/net/wireguard/receive.o \
+                     out/net/wireguard/send.o \
+                     out/net/wireguard/socket.o \
+                     out/net/wireguard/timers.o \
+                     out/net/wireguard/device.o \
+                     out/net/wireguard/peer.o \
+                     out/net/wireguard/queueing.o \
+                     out/net/wireguard/peerlookup.o \
+                     out/net/wireguard/allowedips.o \
+                     out/net/wireguard/ratelimiter.o \
+                     out/net/wireguard/cookie.o \
+                     out/net/wireguard/netlink.o; do
+            test -f "$obj" || { echo "ERROR: missing WireGuard build object: $obj"; exit 1; }
+          done
+          test -f out/net/wireguard/crypto/zinc/chacha20/chacha20.o || { echo 'ERROR: zinc chacha20.o not built'; exit 1; }
+          test -f out/net/wireguard/crypto/zinc/poly1305/poly1305.o || { echo 'ERROR: zinc poly1305.o not built'; exit 1; }
+          test -f out/net/wireguard/crypto/zinc/curve25519/curve25519.o || { echo 'ERROR: zinc curve25519.o not built'; exit 1; }
+          test -f out/net/wireguard/crypto/zinc/blake2s/blake2s.o || { echo 'ERROR: zinc blake2s.o not built'; exit 1; }
+          mkdir -p artifacts
+          # %q: values get shell-quoted, because BMGR contains spaces and commas
+          # and the file is sourced later (unquoted, `Official,` ran as a command).
+          {
+            printf 'BCODE=%q\n' "$(sed -n 's/^-- BakaSU version code:[[:space:]]*//p' build-$DEVICE.log | head -n1)"
+            printf 'BNAME=%q\n' "$(sed -n 's/^-- BakaSU version name:[[:space:]]*//p' build-$DEVICE.log | head -n1)"
+            printf 'BMGR=%q\n' "$(sed -n 's/^-- Supported Managers:[[:space:]]*//p' build-$DEVICE.log | head -n1)"
+          } > artifacts/BKSU_VERSION.txt
+          cat artifacts/BKSU_VERSION.txt
+
+      - name: Fetch AnyKernel3
+        run: |
+          # Pin, never HEAD. See AK3_COMMIT above for why.
+          rm -rf AnyKernel3
+          git clone "$AK3_SOURCE" AnyKernel3
+          git -C AnyKernel3 checkout --detach "$AK3_COMMIT"
+          git -C AnyKernel3 log -1 --format="AnyKernel3 pinned at %h %s"
+          # Remove images folder - we want Image.gz-dtb at zip root
+          rm -rf AnyKernel3/images
+          # Gate the exit-code handling in split_boot().
+          #
+          # The regression was a one-line rewrite from
+          #     case $? in 1) splitfail=1;; 2) touch chromeos;; esac;
+          # to
+          #     [ $? == 1 ] && splitfail=1;
+          # A failing `[` test exits 1, so the line after it reads a
+          # stale 1 and aborts on a successful unpack. Asserting the
+          # `case` form is present is what makes the pin meaningful:
+          # if AK3_COMMIT is ever bumped or the pin dropped, this fails
+          # the build instead of shipping another unflashable zip.
+          grep -q 'splitfail=1;;' AnyKernel3/tools/ak3-core.sh \
+            || { echo 'ERROR: AK3 split_boot() lost its safe exit-code handling (bb45b02 regression); update AK3_COMMIT'; exit 1; }
+
+      - name: Build + pack 3 variants (NSE / SE / DYNAMIC)
+        run: |
+          set -eu
+          # The kernel Image was already built in the previous step and is NOT
+          # variant-specific: the only difference is the fstab node inside the
+          # DTB, so each variant just recompiles the dtbs and repacks the zip.
+          KMAKE="make -j$(nproc) ARCH=$KERNEL_ARCH CC=$PWD/tc/zyc-clang/bin/clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$PWD/tc/zyc-clang/bin/aarch64-linux-gnu- CROSS_COMPILE_ARM32=$PWD/tc/zyc-clang/bin/arm-linux-gnueabi- O=out"
+          mkdir -p artifacts
+          # The loop value stays lowercase because it is the dt-variants/<name>.dtsi
+          # path; VARIANT_UC is the label users see (zip name, installer UI).
+          for VARIANT in $VARIANTS; do
+            VARIANT_UC=$(echo "$VARIANT" | tr '[:lower:]' '[:upper:]')
+            echo "::group::$DEVICE / $VARIANT_UC"
+            # The single variant switch: which fstab fragment
+            # sdm845-xiaomi-common.dtsi includes (shared by all six Xiaomi
+            # SDM845 devices).
+            printf '#include "dt-variants/%s.dtsi"\n' "$VARIANT" > arch/arm64/boot/dts/qcom/xiaomi-dt-variant.dtsi
+            # Drop the old dtbs: kbuild only rebuilds missing or changed
+            # targets, and each variant's DTB must really be recompiled from the
+            # fragment above -- not reused from the previous iteration.
+            rm -f out/arch/arm64/boot/dts/qcom/$DEVICE*.dtb out/arch/arm64/boot/dts/qcom/sdm845*.dtb
+            $KMAKE dtbs
+            rm -rf out/Image.gz-dtb out/img
+            mkdir -p out/Image.gz-dtb out/img
+            cp out/arch/arm64/boot/dts/qcom/$DEVICE*.dtb out/Image.gz-dtb/ 2>/dev/null || true
+            cp out/arch/arm64/boot/dts/qcom/sdm845*.dtb out/Image.gz-dtb/ 2>/dev/null || true
+            cat out/Image.gz/Image.gz out/Image.gz-dtb/*.dtb > out/Image.gz-dtb/Image.gz-dtb
+            ls -la out/Image.gz-dtb/Image.gz-dtb
+            # Fails if the DTB carries an fstab that does not match this variant.
+            python3 scripts/check_device_dtb.py out/Image.gz-dtb/Image.gz-dtb $DEVICE "$VARIANT"
+            # The AnyKernel3 tree is left clean; every edit happens in out/img so
+            # the next variant cannot inherit the previous variant's sed edits.
+            cp -r AnyKernel3/* out/img/
+            cp anykernel/anykernel.sh out/img/anykernel.sh
+            sed -i "s/__VARIANT__/${VARIANT_UC}/g" out/img/anykernel.sh
+            # Same mechanism for the build date shown in the flash banner:
+            # the date the image was built, not the date it was flashed.
+            # UTC so the value does not depend on the runner's timezone.
+            sed -i "s|__BUILD_DATE__|$(date -u +%d.%m.%Y)|g" out/img/anykernel.sh
+            # if/then, not `grep -q ... && { }`: under `bash -e` the && form
+            # returns non-zero when the placeholder is correctly gone.
+            if grep -q "__BUILD_DATE__" out/img/anykernel.sh; then echo "ERROR: __BUILD_DATE__ not substituted"; exit 1; fi
+            # kernel.string must stay shell-parseable: anykernel.sh is SOURCED by
+            # update-binary, so parentheses in the value are a parse error
+            # ("syntax error near unexpected token `('") and every flash dies with
+            # TWRP ERROR 1 before the script runs. Dash only, no brackets.
+            sed -i "s/kernel.string=.*/kernel.string=TanpaNama Kernel ${BRANCH} for $DEVICE - ${VARIANT_UC}/" out/img/anykernel.sh
+            sed -i "s|## Kernel xiaomi sdm845.*|## Kernel xiaomi sdm845 (CAF 4.9.337) by RanggaWbp|" out/img/anykernel.sh
+            sed -i "s|## Features:.*|## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex|" out/img/anykernel.sh
+            # Same class of failure as above, caught before zipping: TWRP only
+            # reports "Updater process ended with ERROR: 1" with no line number,
+            # so a syntax error has to be caught here instead of in the field.
+            sh -n out/img/anykernel.sh || { echo "::error::anykernel.sh fails sh -n after templating"; exit 1; }
+            cp out/Image.gz-dtb/Image.gz-dtb out/img/Image.gz-dtb
+            ZIP_NAME="BakaSU-SUSFS-$DEVICE-${VARIANT_UC}-v${RUN_ID}-$(date +%Y%m%d).zip"
+            ( cd out/img && zip -r9 "$GITHUB_WORKSPACE/artifacts/$ZIP_NAME" . )
+            unzip -l "artifacts/$ZIP_NAME" | tail -n 12
+            echo "::endgroup::"
+          done
+          ls -la artifacts/
+      - name: Collect build metadata
+        run: |
+          set -eu
+          KVER=$(sed -n 's/^CONFIG_LOCALVERSION=//p' out/.config | tr -d '"')
+          echo "KVER=$KVER" >> "$GITHUB_ENV"
+          git log --oneline -15 > artifacts/CHANGELOG.txt
+          # shellcheck disable=SC1091
+          . artifacts/BKSU_VERSION.txt
+          {
+            echo ""
+            echo "Model: $MODEL ($DEVICE)"
+            echo "Branch: $BRANCH"
+            echo "Run: $RUN_ID"
+            echo "BakaSU: $BNAME (code $BCODE)"
+            echo "Supported: $BMGR"
+            echo "Kernel: CAF 4.9.337 $KVER"
+            echo "Date: $(date -u '+%Y-%m-%d %H:%M UTC')"
+          } >> artifacts/CHANGELOG.txt
+
+      - name: Test build summary
+        run: |
+          set -eu
+          {
+            echo "## BakaSU test build (artifact only, no release)"
+            echo "- Device: $MODEL ($DEVICE)"
+            echo "- Branch: $BRANCH"
+            echo "- Commit: ${{ github.sha }}"
+            echo "- Variants: $VARIANTS"
+            echo ""
+            echo "Download the flashable zip(s) from this run's Artifacts section, then flash via TWRP / OrangeFox."
+            echo ""
+            ls -lh artifacts/*.zip
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bakasu-test-${{ inputs.device }}-v${{ github.run_number }}
+          # Only the flashable zip and its short changelog. Uploading out/ here
+          # pushed ~2.6 GB of object files and vmlinux per device for no reason.
+          path: |
+            artifacts/*.zip
+            artifacts/CHANGELOG.txt
+            artifacts/BKSU_VERSION.txt
+          retention-days: 7
+          if-no-files-found: error
