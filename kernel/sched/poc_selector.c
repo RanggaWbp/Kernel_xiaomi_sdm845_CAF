@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * 4.9 CAF backport of upstream kernel/sched/poc_selector.c
- * (Piece-Of-Cake Fast Idle CPU Selector v2.6.3).
+ * (Piece-Of-Cake Fast Idle CPU Selector v3.0.2).
  *
  * This file is #included from kernel/sched/fair.c immediately before
  * select_idle_sibling(), exactly as upstream does.  Adaptations from the
@@ -64,7 +64,7 @@
 #define SCHED_POC_SELECTOR_AUTHOR   "Masahito Suzuki"
 #define SCHED_POC_SELECTOR_PROGNAME "Piece-Of-Cake (POC) CPU Selector"
 
-#define SCHED_POC_SELECTOR_VERSION  "2.6.3"
+#define SCHED_POC_SELECTOR_VERSION  "3.0.2"
 
 /**************************************************************
  * Static keys:
@@ -112,7 +112,7 @@ static bool poc_selector_skip;
  * the sysctl stays meaningful on SMT hardware; the runtime
  * /proc/sys/kernel/sched_poc_smt_fallback can still turn it off.
  */
-DEFINE_STATIC_KEY_TRUE(sched_poc_smt_fallback);
+DEFINE_STATIC_KEY_FALSE(sched_poc_smt_fallback);
 
 /*
  * SMT consecutive layout: sched_poc_smt_consecutive
@@ -165,7 +165,7 @@ DEFINE_STATIC_KEY_TRUE(sched_poc_smt_uniform);
  * Enabled for parity with the requested default; the runtime
  * /proc/sys/kernel/sched_poc_target_sticky can still turn it off.
  */
-DEFINE_STATIC_KEY_TRUE(sched_poc_target_sticky);
+DEFINE_STATIC_KEY_FALSE(sched_poc_target_sticky);
 
 /*
  * Early select: sched_poc_early_select
@@ -255,6 +255,22 @@ DEFINE_STATIC_KEY_TRUE(sched_poc_packed);
 DEFINE_STATIC_KEY_TRUE(sched_poc_rr_improved);
 
 /*
+ * Waker-yield handoff static key (sysctl kernel.sched_poc_waker_yield).
+ *
+ * WF_SYNC promises that the waker blocks right after the wake, freeing
+ * its CPU within microseconds.  When enabled, a sync wakeup that
+ * wake_affine() pulled to the waker's CPU is placed on that CPU itself
+ * (Level 0w): zero follow-on migration, warm L1/L2/TLB.  Many wakers
+ * break the promise, so each waker's recent sync wakes are learned, and
+ * only one whose lies cost less than its kept promises gain gets the
+ * handoff (poc_sync_waker_trusted() in fair.c).
+ *
+ * When disabled, every wakeup is placed as for a dishonest waker; the
+ * history is still learned.  Default on: kept as the A/B baseline.
+ */
+DEFINE_STATIC_KEY_TRUE(sched_poc_waker_yield);
+
+/*
  * Lockless bitmap mode: sched_poc_lockless_bitmap
  * (sysctl kernel.sched_poc_lockless_bitmap)
  *
@@ -294,25 +310,25 @@ DEFINE_STATIC_KEY_TRUE(sched_poc_lockless_bitmap);
  * /proc/sys/kernel/sched_poc_count.
  */
 enum poc_level {
-	POC_LV1S = 0,	/* target CPU sticky (L1/TLB affinity) */
-	POC_LV1T,		/* target core idle */
-	POC_LV1P,		/* prev core idle */
-	POC_LV1R,		/* recent core idle */
-	POC_LV2,		/* idle core in L2 cluster */
-	POC_LV3,		/* idle core across LLC (RR) */
-	POC_LV4S,		/* sync + target CPU idle (no idle cores) */
-	POC_LV4P,		/* prev's SMT sibling (cache locality) */
-	POC_LV4R,		/* recent's SMT sibling (warm cache) */
-	POC_LV4T,		/* target's SMT sibling */
-	POC_LV5,		/* idle CPU in L2 cluster */
-	POC_LV6,		/* idle CPU across LLC (RR) */
+	POC_LV0W = 0,	/* waker-yield: the sync waker's own CPU */
+	POC_LV1S,	/* target CPU sticky (L1/TLB affinity) */
+	POC_LV1T,	/* target core idle */
+	POC_LV1P,	/* prev core idle */
+	POC_LV1R,	/* recent core idle */
+	POC_LV2,	/* idle core in L2 cluster */
+	POC_LV3,	/* idle core across LLC (RR) */
+	POC_LV4P,	/* prev's SMT sibling (cache locality) */
+	POC_LV4R,	/* recent's SMT sibling (warm cache) */
+	POC_LV4T,	/* target's SMT sibling */
+	POC_LV5,	/* idle CPU in L2 cluster */
+	POC_LV6,	/* idle CPU across LLC (RR) */
 	POC_FALLBACK,	/* POC returned -1, CFS fallback */
 	POC_NR_LEVELS
 };
 
 #define POC_SMT_LEVEL_OFFSET (POC_LV5 - POC_LV2)
 
-DEFINE_STATIC_KEY_TRUE(sched_poc_count_enabled);
+DEFINE_STATIC_KEY_FALSE(sched_poc_count_enabled);
 
 static DEFINE_PER_CPU(unsigned long[POC_NR_LEVELS], poc_debug_cnt);
 
@@ -630,27 +646,75 @@ static __always_inline u64 poc_idle_core_mask(u64 cpu_mask,
 }
 #endif /* CONFIG_SCHED_SMT */
 
+/* collective/aggregated state that the per-CPU idle states fold into */
+
+unsigned int __read_mostly poc_pull_budget = 8; /* how many pending frees per pull */
+
+static noinline void poc_aggregate_pull(struct sched_domain_shared *sd_share)
+{
+	int base = sd_share->poc_cpu_base;
+	unsigned int budget = poc_pull_budget;
+	unsigned int head = 0, tail = 0;
+	u8 ring[64];
+	u64 busy = 0;
+	u64 s;
+
+	s = (u64)atomic64_xchg(&sd_share->poc_pending, 0);
+	if (s)
+		busy = (u64)atomic64_read(&sd_share->poc_busy_mask);
+	while (s) {
+		int b = __ffs64(s);
+		int cpu = base + b;
+
+		s &= s - 1;
+		if (cpu >= nr_cpu_ids || !cpu_online(cpu))
+			continue;
+		prefetch(&cpu_rq(cpu)->poc_busy_bit);
+		ring[head++] = b;
+		if (head - tail > budget) {
+			b = ring[tail++];
+			busy &= ~(1ULL << b);
+			busy |= READ_ONCE(cpu_rq(base + b)->poc_busy_bit);
+		}
+	}
+	if (!head)
+		return;
+	while (tail < head) {
+		int b = ring[tail++];
+
+		busy &= ~(1ULL << b);
+		busy |= READ_ONCE(cpu_rq(base + b)->poc_busy_bit);
+	}
+	busy &= sd_share->poc_llc_members;
+	atomic64_set(&sd_share->poc_busy_mask, busy);
+}
+
+/* nothing pending is the common case: check without a stack frame */
+void poc_aggregate(struct sched_domain_shared *sd_share)
+{
+	if (atomic64_read(&sd_share->poc_pending))
+		poc_aggregate_pull(sd_share);
+}
+
 /*
- * __set_cpu_idle_state_poc - Update idle state in atomic64_t bitmap
+ * __set_cpu_idle_state_poc - Publish an idle-state transition (lazy commit)
  * @cpu: CPU number
  * @state: 0=busy, 1=idle
  *
- * Updates the atomic64_t cpus bitmap via atomic64_or/andnot (LOCK'd on x86).
- *
- * On uniform 2-way SMT (Tier 1 & 2: consecutive or stride-N), only
- * the cpus state is updated; core idle state is derived at read time
- * via bit-parallel operations.
- *
- * On exotic SMT (Tier 3: >2-way or non-uniform), also maintains the
- * separate cores state (bitmap or flag array) for O(1) read-time lookup.
- *
- * Only one representation is maintained at a time (single-write),
- * selected by sched_poc_lockless_bitmap.
+ * The CPU-local busy bit (rq->poc_busy_bit) is updated first, then the
+ * transition is published through the per-LLC pending mask; the shared
+ * busy mask is re-derived at select time by poc_aggregate().  If a waker
+ * already committed this CPU as busy at select time, the state is
+ * published and the pending RMW is skipped.
  *
  * Caller (inline wrapper in sched.h) ensures poc_selector_active is on
- * before calling here.  Unlike upstream there is no
- * !sched_asym_cpucap_active() requirement: capacity-class gating in
- * select_idle_cpu_poc() makes the selector safe on asymmetric systems.
+ * and sched_asym_cpucap_active() is false before calling here.
+ *
+ * 4.9 coexistence (C3): when sched_poc_lockless_bitmap is enabled, the
+ * v2.6.3 flag-array / idle-mask write path is used instead of the lazy
+ * commit, so the two representations never race each other.  The lazy
+ * commit state is still initialised, but stays idle (no writes) until the
+ * lockless bitmap is turned off.
  */
 void __set_cpu_idle_state_poc(int cpu, int state)
 {
@@ -658,109 +722,73 @@ void __set_cpu_idle_state_poc(int cpu, int state)
 	struct sched_domain_shared *sd_share;
 	int bit;
 	u64 bit_mask;
-#ifdef CONFIG_SCHED_SMT
-	u64 smt;
-	u64 core_bitmask;
-	int core_bit;
-	bool core_idle;
-	u64 tmp;
-	u64 cpus;
-	u64 cores;
-	int s;
-#endif
 
-	if (!static_branch_unlikely(&sched_poc_lockless_bitmap) &&
-			!state && READ_ONCE(rq->poc_idle_committed))
-		return;
+	/* 4.9 coexistence: lockless bitmap mode keeps the v2.6.3 writes */
+	if (static_branch_unlikely(&sched_poc_lockless_bitmap)) {
+		rcu_read_lock();
+		sd_share = rcu_dereference(per_cpu(sd_llc_shared, cpu));
+		if (!sd_share || !sd_share->poc_fast_eligible) {
+			rcu_read_unlock();
+			return;
+		}
+		bit = cpu - sd_share->poc_cpu_base;
+		bit_mask = 1ULL << bit;
 
-	rcu_read_lock();
-	sd_share = rcu_dereference(per_cpu(sd_llc_shared, cpu));
-	if (!sd_share || !sd_share->poc_fast_eligible) {
+		if (state > 0) {
+			WRITE_ONCE(sd_share->poc_idle_cpus[bit], 1);
+			WRITE_ONCE(rq->poc_idle_committed, 0);
+			atomic64_or(bit_mask, &sd_share->poc_idle_cpus_mask);
+		} else {
+			WRITE_ONCE(sd_share->poc_idle_cpus[bit], 0);
+			if (READ_ONCE(rq->poc_idle_committed)) {
+				rcu_read_unlock();
+				return;
+			}
+			atomic64_andnot(bit_mask, &sd_share->poc_idle_cpus_mask);
+			WRITE_ONCE(rq->poc_idle_committed, 1);
+		}
 		rcu_read_unlock();
 		return;
 	}
 
-	bit = cpu - sd_share->poc_cpu_base;
-	bit_mask = 1ULL << bit;
+	/* Lazy commit path: local busy bit + pending publish (commit-skip) */
+	{
+		u64 bm = 0;
 
-	if (static_branch_unlikely(&sched_poc_lockless_bitmap)) {
-		WRITE_ONCE(sd_share->poc_idle_cpus[bit], state > 0 ? 1 : 0);
-	} else if (state > 0) {
-		/* Entering idle: clear any stale committed flag */
-		WRITE_ONCE(rq->poc_idle_committed, 0);
-		atomic64_or(bit_mask, &sd_share->poc_idle_cpus_mask);
-	} else {
-		/*
-		 * Exiting idle: if a waker already committed (cleared the
-		 * bitmap bit), skip the redundant atomic on the shared
-		 * cacheline.  The flag lives in rq's first cacheline —
-		 * same line the waker already dirtied via ttwu_pending.
-		 */
-		atomic64_andnot(bit_mask, &sd_share->poc_idle_cpus_mask);
-		WRITE_ONCE(rq->poc_idle_committed, 1);
-	}
-
-#ifdef CONFIG_SCHED_SMT
-	if (sched_smt_active()) {
-		/* Tier 1 & 2: read-time derivation, no write-path cost */
-		if (static_branch_likely(&sched_poc_smt_uniform)) {
+		bit = 0;
+		rcu_read_lock();
+		sd_share = rcu_dereference(per_cpu(sd_llc_shared, cpu));
+		if (sd_share && sd_share->poc_fast_eligible)
+			bit = cpu - sd_share->poc_cpu_base;
+		if (bit >= 0 && bit < 64)
+			bm = 1ULL << bit;
+		WRITE_ONCE(rq->poc_busy_bit, state > 0 ? 0 : bm);
+		if (!sd_share || !sd_share->poc_fast_eligible) {
 			rcu_read_unlock();
 			return;
 		}
 		/*
-		 * Tier 3 (exotic SMT): maintain separate cores state.
-		 * Check whether all SMT siblings are idle.
+		 * Skip the pending RMW only when the shared busy mask already
+		 * shows the new state (e.g. a waker committed this CPU as busy
+		 * at select time).  Idle transitions must be published too, or
+		 * a bit set by poc_commit_selection()/poc_aggregate() is never
+		 * cleared and the CPU stays busy in the shared mask forever.
 		 */
-		smt = sd_share->poc_smt_mask[bit];
-		core_bitmask = smt & (-smt); /* core representative */
-		core_bit = __builtin_ctzll(core_bitmask);
-
-		if (static_branch_unlikely(&sched_poc_lockless_bitmap)) {
-			/*
-			 * Flag array mode: check siblings via WRITE_ONCE-stored
-			 * flags.  smp_wmb() ensures our store to poc_idle_cpus[]
-			 * is visible before we read sibling flags.
-			 * On x86 TSO: compiler barrier only (~0 cyc).
-			 * On ARM64: dmb ishst.
-			 */
-			smp_wmb();
-			tmp = smt;
-
-			core_idle = state > 0;
-			while (core_idle && tmp) {
-				s = __builtin_ctzll(tmp);
-
-				if (!READ_ONCE(sd_share->poc_idle_cpus[s]))
-					core_idle = false;
-				tmp &= tmp - 1;
-			}
-			WRITE_ONCE(sd_share->poc_idle_cores[core_bit],
-				   core_idle ? 1 : 0);
-		} else {
-			/*
-			 * smp_mb__after_atomic() ensures our atomic store is
-			 * visible before we read sibling bits.  On x86 TSO this
-			 * is a compiler barrier (~0 cyc); on ARM64: dmb ish.
-			 */
-			smp_mb__after_atomic();
-			cpus = (u64)atomic64_read(&sd_share->poc_idle_cpus_mask);
-			core_idle = (cpus & smt) == smt;
-			cores = (u64)atomic64_read(&sd_share->poc_idle_cores_mask);
-
-			if (core_idle) {
-				if (!(cores & core_bitmask))
-					atomic64_or(core_bitmask,
-						    &sd_share->poc_idle_cores_mask);
-			} else {
-				if (cores & core_bitmask)
-					atomic64_andnot(core_bitmask,
-						    &sd_share->poc_idle_cores_mask);
-			}
+		if (!!((u64)atomic64_read(&sd_share->poc_busy_mask) & bm) == !state) {
+			rcu_read_unlock();
+			return;
 		}
+		/*
+		 * poc_aggregate_pull() reads rq->poc_busy_bit after its fully
+		 * ordered xchg took this bit, but atomic64_or() alone is not
+		 * ordered after the store above: on a weakly ordered CPU the bit
+		 * could be seen first and the stale state be pulled into the busy
+		 * mask.  Costs nothing on x86.
+		 */
+		smp_wmb();
+		atomic64_or(1ULL << (bit & 63), &sd_share->poc_pending);
+		rcu_read_unlock();
 	}
-#endif /* CONFIG_SCHED_SMT */
-
-	rcu_read_unlock();
 }
 
 /**************************************************************
@@ -964,11 +992,11 @@ static __always_inline int poc_try_idle_smt(int base, int cpu,
 #endif /* CONFIG_SCHED_SMT */
 
 /*
- * poc_commit_selection - Atomically clear selected CPU from idle bitmap
+ * poc_commit_selection - Atomically mark selected CPU busy (lazy commit)
  * @cpu: the CPU number selected by POC
  * @sd_share: per-LLC shared data
  *
- * Clears the selected CPU's bit in poc_idle_cpus_mask at selection
+ * Marks the selected CPU as taken in the shared state at selection
  * time to close the race window where multiple waker CPUs read the
  * same stale bitmap and select the same idle CPU.  The do_idle()
  * exit path performs an idempotent clear as a safety net for
@@ -976,21 +1004,60 @@ static __always_inline int poc_try_idle_smt(int base, int cpu,
  * fires at most once per selection.
  */
 static __always_inline void poc_commit_selection(int cpu,
-	struct sched_domain_shared *sd_share)
+						 struct sched_domain_shared *sd_share)
 {
 	if (cpu_rq(cpu)->nr_running <= 2) {
 		int bit = cpu - sd_share->poc_cpu_base;
+		u64 bm = 1ULL << bit;
 
+		/* 4.9 coexistence: lockless bitmap mode keeps v2.6.3 commits */
 		if (static_branch_unlikely(&sched_poc_lockless_bitmap)) {
 			WRITE_ONCE(sd_share->poc_idle_cpus[bit], 0);
 			smp_wmb();
-		} else {
-			atomic64_andnot(1ULL << bit, &sd_share->poc_idle_cpus_mask);
+			atomic64_andnot(bm, &sd_share->poc_idle_cpus_mask);
 			smp_mb__after_atomic();
-			/* Mark committed so target skips redundant andnot on wakeup */
 			WRITE_ONCE(cpu_rq(cpu)->poc_idle_committed, 1);
+			return;
 		}
+
+		/* lazy commit: mark the selected CPU busy in the busy mask */
+		atomic64_or(bm, &sd_share->poc_busy_mask);
+		/*
+		 * The commit is newer than any pending idle transition of
+		 * this CPU: consume it, or the next poc_aggregate() pulls the
+		 * still-idle local bit and undoes the commit before the wakee
+		 * gets to run, letting the rest of the burst stack on it.
+		 */
+		if (atomic64_read(&sd_share->poc_pending) & bm)
+			atomic64_andnot(bm, &sd_share->poc_pending);
+		smp_mb__after_atomic();
+		WRITE_ONCE(cpu_rq(cpu)->poc_idle_committed, 1);
 	}
+}
+
+/*
+ * poc_commit_cpu - Commit a CPU picked outside select_idle_cpu_poc()
+ * @cpu: CPU that select_idle_sibling() is about to return
+ *
+ * The early-select returns in select_idle_sibling() place a wakee on an
+ * idle core found by is_idle_core() without going through POC.  Until
+ * that CPU leaves its idle loop it still reads as idle here, so the
+ * next wakee of the same burst can be sent to the same CPU and queue
+ * behind the first one.  Commit it the same way a POC pick is committed.
+ */
+void poc_commit_cpu(int cpu)
+{
+	struct sched_domain_shared *sd_share;
+
+	/*
+	 * Called from select_idle_sibling() (rq lock held, no RCU read
+	 * section); the pre-allocated per-LLC share is safe while the rq
+	 * is locked and domains are serialized by hotplug.  Use raw to
+	 * avoid a PROVE_RCU warning on a path that cannot sleep.
+	 */
+	sd_share = rcu_dereference_raw(per_cpu(sd_llc_shared, cpu));
+	if (sd_share && sd_share->poc_fast_eligible)
+		poc_commit_selection(cpu, sd_share);
 }
 
 /*
@@ -1027,8 +1094,8 @@ static __always_inline void poc_commit_selection(int cpu,
  *          search origin for L2/L3/L5/L6)
  * @prev: task's previous CPU (Level 4 cache locality preference)
  * @recent: task's recent_used_cpu (-1 if none; pre-filtered by caller)
- * @sync: 1 if synchronous wakeup (Level 4s: waker yields CPU)
  * @sd_share: per-LLC shared data (caller provides; never NULL)
+ * @p: the waking task (capacity-class gating)
  * @allowed: task's cpumask (p->cpus_ptr) for affinity filtering
  *
  * Two operating modes (sysctl kernel.sched_poc_smt_fallback):
@@ -1069,212 +1136,222 @@ static __always_inline void poc_commit_selection(int cpu,
  *          -2 if SIS_UTIL overload (caller should skip CFS)
  */
 static __always_inline int select_idle_cpu_poc(int target, int prev,
-				int recent, int sync,
-				struct sched_domain_shared *sd_share,
-				const struct cpumask *allowed)
+			int recent,
+			struct sched_domain_shared *sd_share,
+			struct task_struct *p,
+			const struct cpumask *allowed)
 {
 	int base = sd_share->poc_cpu_base;
-	int rct_bit = recent - base;
-	int tgt_bit = target - base;
-	int prv_bit = prev   - base;
-#ifdef CONFIG_SCHED_SMT
-	u64 core_mask __maybe_unused;
-#endif
-	u64 affinity;
-	u64 cpu_mask;
-	int level_offset = 0;
-
-#ifdef CONFIG_SCHED_SMT
-	/* SMT fallback: bail to CFS for SMT sibling selection */
-	if (sched_smt_active() &&
-			static_branch_unlikely(&sched_poc_smt_fallback) &&
-			!READ_ONCE(sd_share->has_idle_cores))
-		return -1;
-#endif
-
-	if (static_branch_unlikely(&sched_poc_lockless_bitmap))
-		prefetch(sd_share->poc_idle_cpus);
-	else
-		prefetch(&sd_share->poc_idle_cpus_mask);
-#ifdef CONFIG_SCHED_SMT
-	if (sched_smt_active()) {
-		if (!static_branch_likely(&sched_poc_smt_uniform)) {
-			if (static_branch_unlikely(&sched_poc_lockless_bitmap))
-				prefetch(sd_share->poc_idle_cores);
-			else
-				prefetch(&sd_share->poc_idle_cores_mask);
-			if (POC_CPU_VALID(recent))
-				prefetch(&sd_share->poc_smt_mask[rct_bit]);
-			prefetch(&sd_share->poc_smt_mask[tgt_bit]);
-			prefetch(&sd_share->poc_smt_mask[prv_bit]);
-		}
-	}
-#endif
-	if (sched_cluster_active())
-		prefetch(&sd_share->poc_cluster_mask[tgt_bit]);
-
-	affinity = poc_cpumask_to_u64(allowed, sd_share);
-
 	/*
-	 * Capacity-class gating (4.9 backport addition).
+	 * Waker-yield handoff (sysctl kernel.sched_poc_waker_yield).
 	 *
-	 * Upstream refuses to run at all when the system has asymmetric
-	 * CPU capacity, because POC's search ignores capacity entirely.
-	 * On a big.LITTLE machine the LLC usually spans both clusters, so
-	 * that would make the whole selector dead weight.  Instead, the
-	 * candidate mask is intersected with the target's capacity class,
-	 * which keeps the O(1) search and guarantees a heavy task is never
-	 * offered a smaller core.  On a symmetric system every entry of
-	 * poc_capacity_mask[] is the full LLC member mask, so this is a
-	 * no-op AND.
+	 * The probe runs on the waker's CPU (non-preemptible ttwu context),
+	 * so smp_processor_id() is the waker.  On a sync wakeup that
+	 * wake_affine() pulled to the waker's CPU, with the waker the only
+	 * runnable task there, that CPU will be free within microseconds if
+	 * the waker blocks right after the wake, as WF_SYNC promises.  Place
+	 * the wakee there: zero follow-on migration, and the wakee inherits
+	 * the waker's hot L1/L2/TLB.
+	 *
+	 * Many sync wakers break that promise and keep running, which would
+	 * leave the wakee queued behind them while idle cores exist.  The
+	 * handoff is therefore taken only for a waker whose recent sync wakes
+	 * kept it (poc_sync_decide() in fair.c).
 	 */
-	if (POC_CPU_IN_LLC(tgt_bit))
-		affinity &= sd_share->poc_capacity_mask[tgt_bit];
+	{
+		int waker_cpu = smp_processor_id();
+		int wbit = waker_cpu - base;
+		u64 aff = poc_cpumask_to_u64(allowed, sd_share);
 
-	cpu_mask = poc_idle_cpu_mask(affinity, sd_share);
+		if (wbit >= 0 && wbit < 64 &&
+		    (aff & (1ULL << wbit)) &&
+		    __this_cpu_read(poc_sync_verdict) != POC_SYNC_NO)
+			POC_RETURN(waker_cpu, POC_LV0W);
+	}
 
-	/* Level 0: Saturation — no idle CPU */
-	if (!cpu_mask)
-		return -1;
+	/* lazy commit: refresh the shared busy mask from pending transitions */
+	poc_aggregate(sd_share);
+
+	{
+		int rct_bit __maybe_unused = recent - base;
+		int tgt_bit = target - base;
+		int prv_bit = prev   - base;
+#ifdef CONFIG_SCHED_SMT
+		u64 core_mask __maybe_unused;
+#endif
+		u64 affinity;
+		u64 cpu_mask;
+		int level_offset = 0;
 
 #ifdef CONFIG_SCHED_SMT
-	if (sched_smt_active()) {
-		core_mask = poc_idle_core_mask(cpu_mask, sd_share);
-
-		/* Level 1r: recent's core is idle (warm cache) */
-		if (!static_branch_likely(&sched_poc_early_select) &&
-				core_mask && POC_CPU_IN_LLC(rct_bit) && POC_IDLE_CORE(rct_bit))
-			POC_RETURN(recent, POC_LV1R);
-
-		/* Level 1s: target CPU sticky — L1/TLB affinity shortcut */
-		if (static_branch_unlikely(&sched_poc_target_sticky) && POC_IDLE_CPU(tgt_bit))
-			POC_RETURN(target, POC_LV1S);
-
-		if (core_mask) {
-			/*
-			 * Idle core path: T → P order.
-			 * Target first — wake_affine chose it for data sharing
-			 * and the full core is free.
-			 */
-
-			/* Level 1t: target CPU's core is idle → return it */
-			if (!static_branch_likely(&sched_poc_early_select) &&
-					POC_IDLE_CORE(tgt_bit))
-				POC_RETURN(target, POC_LV1T);
-
-			/* Level 1p: prev's core is idle (task's L1/L2 warm) */
-			if (prev != target && POC_CPU_IN_LLC(prv_bit) && POC_IDLE_CORE(prv_bit))
-				POC_RETURN(prev, POC_LV1P);
-
-			cpu_mask = core_mask;
-		} else {
-			int cpu;
-
-			/* Level 4s: sync wakeup + target CPU idle →
-			 * waker will sleep imminently, freeing the core */
-			if (sync && POC_IDLE_CPU(tgt_bit))
-				POC_RETURN(target, POC_LV4S);
-
-			/*
-			 * No-idle-core path: P → T → R order.
-			 * Target itself was already tried at Level 1s/4s;
-			 * prioritize task's own cache (prev, recent) over
-			 * waker locality (target's sibling).
-			 */
-
-			/* Level 4p: prev's SMT sibling (cache locality) */
-			if (prev != target && POC_CPU_IN_LLC(prv_bit)) {
-				cpu = POC_IDLE_SMT(prev);
-				POC_RETURN_IF(cpu, POC_LV4P);
-			}
-
-			/* Level 4t: target's SMT sibling */
-			cpu = POC_IDLE_SMT(target);
-			POC_RETURN_IF(cpu, POC_LV4T);
-
-			/* Level 4r: recent's SMT sibling (warm cache) */
-			if (POC_CPU_IN_LLC(rct_bit)) {
-				cpu = POC_IDLE_SMT(recent);
-				POC_RETURN_IF(cpu, POC_LV4R);
-			}
-
-			/* SIS_UTIL overload gate for Level 5/6 */
-			if (!static_branch_likely(&sched_poc_greedy_search) &&
-			    sched_feat(SIS_UTIL) && !READ_ONCE(sd_share->nr_idle_scan))
-				return -2;
-
-			level_offset = POC_SMT_LEVEL_OFFSET;
-		}
-	}
-	else
+		/* SMT fallback: bail to CFS for SMT sibling selection */
+		if (sched_smt_active() &&
+				static_branch_unlikely(&sched_poc_smt_fallback) &&
+				!READ_ONCE(sd_share->has_idle_cores))
+			return -1;
 #endif
-	{
-		/* Level 1r: recent CPU is idle (non-SMT) */
-		if (!static_branch_likely(&sched_poc_early_select) &&
-				POC_CPU_IN_LLC(rct_bit) && POC_IDLE_CPU(rct_bit))
-			POC_RETURN(recent, POC_LV1R);
-		/* Level 1t: target CPU is idle → return (non-SMT) */
-		if (POC_IDLE_CPU(tgt_bit))
-			POC_RETURN(target, POC_LV1T);
-		/* Level 1p: prev CPU is idle (non-SMT) */
-		if (prev != target && POC_CPU_IN_LLC(prv_bit) && POC_IDLE_CPU(prv_bit))
-			POC_RETURN(prev, POC_LV1P);
-	}
 
-	if (static_branch_likely(&sched_poc_packed)) {
+		prefetch(&sd_share->poc_busy_mask);
+#ifdef CONFIG_SCHED_SMT
+		if (sched_smt_active()) {
+			if (!static_branch_likely(&sched_poc_smt_uniform)) {
+				if (POC_CPU_VALID(recent))
+					prefetch(&sd_share->poc_smt_mask[rct_bit]);
+				prefetch(&sd_share->poc_smt_mask[tgt_bit]);
+				prefetch(&sd_share->poc_smt_mask[prv_bit]);
+			}
+		}
+#endif
+		if (sched_cluster_active())
+			prefetch(&sd_share->poc_cluster_mask[tgt_bit]);
+
+		affinity = poc_cpumask_to_u64(allowed, sd_share);
+
 		/*
-		* Level 2+3 / 5+6: packed priority search (≤32 CPUs/LLC)
-		*
-		* Packs cluster candidates (high priority) into lower 32 bits
-		* and all LLC candidates (low priority) into upper 32 bits.
-		* A single TZCNT resolves the highest-priority idle CPU.
-		* Level discrimination: (raw >> 5) yields 0 (cluster) or 1 (LLC).
-		*
-		* rr_improved=ON: rotation amount via golden-ratio scramble.
-		* rr_improved=OFF: rotation amount is (counter & 31).
-		*/
-		unsigned int counter = __this_cpu_inc_return(poc_rr_counter);
-		int rot;
-		u32 cls = 0;
-		u32 all;
-		u64 packed;
-		int raw, bit;
+		 * Capacity-class gating (4.9 backport addition).
+		 *
+		 * Upstream refuses to run at all when the system has asymmetric
+		 * CPU capacity, because POC's search ignores capacity entirely.
+		 * On a big.LITTLE machine the LLC usually spans both clusters, so
+		 * that would make the whole selector dead weight.  Instead, the
+		 * candidate mask is intersected with the target's capacity class,
+		 * which keeps the O(1) search and guarantees a heavy task is never
+		 * offered a smaller core.  On a symmetric system every entry of
+		 * poc_capacity_mask[] is the full LLC member mask, so this is a
+		 * no-op AND.
+		 */
+		if (POC_CPU_IN_LLC(tgt_bit))
+			affinity &= sd_share->poc_capacity_mask[tgt_bit];
 
-		if (static_branch_likely(&sched_poc_rr_improved))
-			rot = (int)(POC_SCRAMBLE(counter) >> 27);
+		cpu_mask = poc_idle_cpu_mask(affinity, sd_share);
+
+		/* Level 0s: Saturation — no idle CPU */
+		if (!cpu_mask)
+			return -1;
+
+#ifdef CONFIG_SCHED_SMT
+		if (sched_smt_active()) {
+			core_mask = poc_idle_core_mask(cpu_mask, sd_share);
+
+			/* Level 1s: target CPU sticky — L1/TLB affinity shortcut */
+			if (static_branch_unlikely(&sched_poc_target_sticky) && POC_IDLE_CPU(tgt_bit))
+				POC_RETURN(target, POC_LV1S);
+
+			if (core_mask) {
+				/*
+				 * Idle core path.  An idle recent or target core was
+				 * already taken in select_idle_sibling() (Level 1r/1t).
+				 */
+
+				/* Level 1p: prev's core is idle (task's L1/L2 warm) */
+				if (prev != target && POC_CPU_IN_LLC(prv_bit) && POC_IDLE_CORE(prv_bit))
+					POC_RETURN(prev, POC_LV1P);
+
+				cpu_mask = core_mask;
+			} else {
+				int cpu;
+
+				/*
+				 * No-idle-core path: P -> T -> R order.
+				 * Prioritize task's own cache (prev, recent) over
+				 * waker locality (target and its sibling).  A sync
+				 * waker's own CPU is handled by waker-yield above,
+				 * gated on its learned honesty: a raw WF_SYNC is no
+				 * reason to prefer target here.
+				 */
+
+				/* Level 4p: prev's SMT sibling (cache locality) */
+				if (prev != target && POC_CPU_IN_LLC(prv_bit)) {
+					cpu = POC_IDLE_SMT(prev);
+					POC_RETURN_IF(cpu, POC_LV4P);
+				}
+
+				/* Level 4t: target's SMT sibling */
+				cpu = POC_IDLE_SMT(target);
+				POC_RETURN_IF(cpu, POC_LV4T);
+
+				/* Level 4r: recent's SMT sibling (warm cache) */
+				if (POC_CPU_IN_LLC(rct_bit)) {
+					cpu = POC_IDLE_SMT(recent);
+					POC_RETURN_IF(cpu, POC_LV4R);
+				}
+
+				/* SIS_UTIL overload gate for Level 5/6 (greedy_search=0) */
+				if (!static_branch_likely(&sched_poc_greedy_search) &&
+				    sched_feat(SIS_UTIL) && !READ_ONCE(sd_share->nr_idle_scan))
+					return -2;
+
+				level_offset = POC_SMT_LEVEL_OFFSET;
+			}
+		}
 		else
-			rot = counter & 31;
-
-		if (sched_cluster_active() &&
-				sd_share->poc_cluster_valid)
-			cls = ror32((u32)(cpu_mask &
-				sd_share->poc_cluster_mask[tgt_bit]), rot);
-
-		all = ror32((u32)cpu_mask, rot);
-		packed = (u64)cls | ((u64)all << 32);
-
-		raw = POC_CTZ64(packed);
-		bit = ((raw & 31) + rot) & 31;
-
-		POC_RETURN(base + bit, POC_LV2 + (raw >> 5) + level_offset);
-	} else {
-		/* Level 2/5: idle core/cpu in target's L2 cluster */
-		if (sched_cluster_active()
-				&& sd_share->poc_cluster_valid) {
-			int cpu = poc_cluster_search(
-				base, tgt_bit, sd_share, cpu_mask);
-			if (POC_CPU_VALID(cpu))
-				POC_RETURN(cpu, POC_LV2 + level_offset);
+#endif
+		{
+			/* Level 1t: target CPU is idle -> return (non-SMT) */
+			if (POC_IDLE_CPU(tgt_bit))
+				POC_RETURN(target, POC_LV1T);
+			/* Level 1p: prev CPU is idle (non-SMT) */
+			if (prev != target && POC_CPU_IN_LLC(prv_bit) && POC_IDLE_CPU(prv_bit))
+				POC_RETURN(prev, POC_LV1P);
 		}
 
-		/* Level 3/6: idle core/cpu across LLC via RR */
-		{
+		if (static_branch_likely(&sched_poc_packed)) {
+			/*
+			 * Level 2+3 / 5+6: packed priority search (<=32 CPUs/LLC)
+			 *
+			 * Packs cluster candidates (high priority) into lower 32 bits
+			 * and all LLC candidates (low priority) into upper 32 bits.
+			 * A single TZCNT resolves the highest-priority idle CPU.
+			 * Level discrimination: (raw >> 5) yields 0 (cluster) or 1 (LLC).
+			 *
+			 * rr_improved=ON: rotation amount via golden-ratio scramble.
+			 * rr_improved=OFF: rotation amount is (counter & 31).
+			 */
 			unsigned int counter = __this_cpu_inc_return(poc_rr_counter);
-			int rr_cpu = poc_select_rr(base, cpu_mask, counter);
-			POC_RETURN(rr_cpu, POC_LV3 + level_offset);
+			int rot;
+			u32 cls = 0;
+			u32 all;
+			u64 packed;
+			int raw, bit;
+
+			if (static_branch_likely(&sched_poc_rr_improved))
+				rot = (int)(POC_SCRAMBLE(counter) >> 27);
+			else
+				rot = counter & 31;
+
+			if (sched_cluster_active() &&
+					sd_share->poc_cluster_valid)
+				cls = ror32((u32)(cpu_mask &
+					sd_share->poc_cluster_mask[tgt_bit]), rot);
+
+			all = ror32((u32)cpu_mask, rot);
+			packed = (u64)cls | ((u64)all << 32);
+
+			raw = POC_CTZ64(packed);
+			bit = ((raw & 31) + rot) & 31;
+
+			POC_RETURN(base + bit, POC_LV2 + (raw >> 5) + level_offset);
+		} else {
+			/* Level 2/5: idle core/cpu in target's L2 cluster */
+			if (sched_cluster_active()
+					&& sd_share->poc_cluster_valid) {
+				int cpu = poc_cluster_search(
+					base, tgt_bit, sd_share, cpu_mask);
+				if (POC_CPU_VALID(cpu))
+					POC_RETURN(cpu, POC_LV2 + level_offset);
+			}
+
+			/* Level 3/6: idle core/cpu across LLC via RR */
+			{
+				unsigned int counter = __this_cpu_inc_return(poc_rr_counter);
+				int rr_cpu = poc_select_rr(base, cpu_mask, counter);
+
+				POC_RETURN(rr_cpu, POC_LV3 + level_offset);
+			}
 		}
 	}
 }
+
 
 /**************************************************************
  * Sysctl interface and initialization:
@@ -1759,13 +1836,13 @@ static struct kobj_attribute poc_count_##fname##_attr = {		\
 	.show = poc_count_##fname##_show,				\
 }
 
+DEFINE_POC_COUNT_ATTR(l0w, POC_LV0W);
 DEFINE_POC_COUNT_ATTR(l1s, POC_LV1S);
 DEFINE_POC_COUNT_ATTR(l1t, POC_LV1T);
 DEFINE_POC_COUNT_ATTR(l1p, POC_LV1P);
 DEFINE_POC_COUNT_ATTR(l1r, POC_LV1R);
 DEFINE_POC_COUNT_ATTR(l2, POC_LV2);
 DEFINE_POC_COUNT_ATTR(l3, POC_LV3);
-DEFINE_POC_COUNT_ATTR(l4s, POC_LV4S);
 DEFINE_POC_COUNT_ATTR(l4p, POC_LV4P);
 DEFINE_POC_COUNT_ATTR(l4r, POC_LV4R);
 DEFINE_POC_COUNT_ATTR(l4t, POC_LV4T);
@@ -1791,13 +1868,13 @@ static struct kobj_attribute poc_count_reset_attr = {
 };
 
 static struct attribute *poc_count_attrs[] = {
+	&poc_count_l0w_attr.attr,
 	&poc_count_l1s_attr.attr,
 	&poc_count_l1t_attr.attr,
 	&poc_count_l1p_attr.attr,
 	&poc_count_l1r_attr.attr,
 	&poc_count_l2_attr.attr,
 	&poc_count_l3_attr.attr,
-	&poc_count_l4s_attr.attr,
 	&poc_count_l4p_attr.attr,
 	&poc_count_l4r_attr.attr,
 	&poc_count_l4t_attr.attr,
@@ -1847,4 +1924,173 @@ err_status:
 late_initcall(sched_poc_status_init);
 
 #endif /* CONFIG_SYSFS */
+
+/*
+ * Learned WF_SYNC honesty: the wakeup-time hooks.  The sleep-side half
+ * lives in poc_sync.h; this side is split off because it needs the whole
+ * selector above it.
+ *
+ * ------------------- waker-yield handoff (Level 0w) -------------------
+ *
+ * WF_SYNC promises that the waker blocks right after the wake, freeing
+ * its CPU within microseconds.  When enabled, a sync wakeup that
+ * wake_affine() pulled to the waker's CPU is placed on that CPU itself
+ * (Level 0w): zero follow-on migration, warm L1/L2/TLB.
+ *
+ * A waker that keeps that promise gains about what it may still run,
+ * POC_SYNC_LIE_NS (1us), versus an idle wakeup.  A waker that breaks it
+ * serialises the wakee behind it for however long it then runs.  Each
+ * waker therefore learns from its last 16 sync wakes whether they paid.
+ */
+
+/*
+ * A pending sync wake is timed by how long its waker has been on a CPU
+ * since it was issued.  A sleep in time may still keep it; a later wake
+ * starts a new mark.
+ */
+static inline void poc_sync_note_wake(void)
+{
+	struct poc_sync *ps = &current->poc_sync;
+	u64 now = local_clock();
+
+	if (ps->mark) {
+		if (now - (ps->mark - 1) <= POC_SYNC_LIE_NS) {
+			ps->joined = true;
+			return;
+		}
+		poc_sync_resolve(current, now - (ps->mark - 1));
+	}
+	ps->mark = now + 1;
+	ps->on_waker_cpu = false;
+	ps->joined = false;
+}
+
+/*
+ * May @p take the CPU of current, its sync waker?  Only if wake_affine()
+ * pulled it there (@target) and nothing else is queued there.  A hub
+ * pulled onto a partner's CPU must not be handed the first wakee of its
+ * next burst there as well.  A wakee that never issued a sync wake has
+ * no say: how its other wakeups are handled is CFS's business.
+ */
+static inline u8 poc_sync_decide(struct task_struct *p, int prev, int target)
+{
+	int cpu = smp_processor_id();
+	struct rq *rq = cpu_rq(cpu);
+
+	if (!static_branch_likely(&sched_poc_waker_yield) ||
+	    target != cpu ||
+	    rq->nr_running > 1 ||
+	    !cpus_share_cache(cpu, prev) ||
+	    !cpumask_test_cpu(cpu, tsk_cpus_allowed(p)) ||
+	    !poc_sync_waker_trusted(current) ||
+	    !poc_sync_wakee_trusted(p))
+		return POC_SYNC_NO;
+	return POC_SYNC_YES;
+}
+
+/*
+ * select_idle_sibling() hook, once the early idle-core checks found
+ * nothing.  Returns the CPU POC picked, -1 to let CFS search on, or -2 to
+ * skip CFS's search as well.
+ *
+ * POC returns -2 when the SIS_UTIL overload gate fires (smt_fallback=0 and
+ * greedy_search=0 only).  POC has already checked prev's SMT sibling
+ * (Level 4) and decided broader search is not worthwhile.  CFS would reach
+ * the same conclusion, so skip select_idle_smt/select_idle_cpu.
+ *
+ * POC returns -1 for Level 0s saturation (no idle CPUs in bitmap), but CFS
+ * may still find sched_idle CPUs, so we must NOT skip CFS in that case.
+ */
+static __always_inline int poc_select_idle_sibling(struct task_struct *p,
+						   int prev, int target,
+						   int recent)
+{
+	struct sched_domain_shared *sd_share =
+		rcu_dereference_check(per_cpu(sd_llc_shared, target),
+				      rcu_read_lock_held());
+
+	if (static_branch_likely(&poc_selector_active)
+			&& sd_share && likely(sd_share->poc_fast_eligible)) {
+		int cpu = select_idle_cpu_poc(target, prev, recent,
+					      sd_share, p, tsk_cpus_allowed(p));
+
+		if (cpu != -1)
+			return cpu;
+	} else {
+		poc_check_skip_fallback();
+	}
+	poc_count(POC_FALLBACK);
+	return -1;
+}
+
+/* select_idle_sibling()'s last resort: avoid enqueuing behind RT/DL tasks on target */
+static __always_inline int poc_last_resort(int prev, int target)
+{
+	if (static_branch_likely(&poc_selector_active) &&
+	    rt_task(cpu_rq(target)->curr) &&
+	    prev != target && !rt_task(cpu_rq(prev)->curr))
+		return prev;
+	return target;
+}
+
+/* the fast path of select_task_rq_fair() with POC active */
+static int poc_select_wake_cpu(struct task_struct *p, int prev, int target, int sync)
+{
+	bool learn = sync && in_task() && current->sched_class == &fair_sched_class;
+	u8 verdict = POC_SYNC_NO;
+	int new_cpu;
+
+	if (learn) {
+		poc_sync_note_wake();
+		__this_cpu_write(poc_sync_noted, p);
+		verdict = poc_sync_decide(p, prev, target);
+	}
+	__this_cpu_write(poc_sync_verdict, verdict);
+
+	/* not the waker's CPU: an idle prev core is the cheapest place */
+	if (verdict == POC_SYNC_NO && !sched_asym_cpucap_active() &&
+	    cpumask_test_cpu(prev, tsk_cpus_allowed(p)) && is_idle_core(prev)) {
+		p->recent_used_cpu = prev;
+		poc_count(POC_LV1P);
+		poc_commit_cpu(prev);
+		new_cpu = prev;
+	} else {
+		new_cpu = select_idle_sibling(p, prev, target, sync);
+	}
+
+	return new_cpu;
+}
+
+/*
+ * A sync wakee on its waker's CPU.  A trusted waker
+ * (poc_sync_waker_trusted()) sleeps within POC_SYNC_LIE_NS of its own
+ * CPU time or lies briefly.  If it may still have more sync wakes to
+ * issue (poc_sync_waker_busy()), let the wakee wait for it to sleep
+ * rather than cut off the rest of the burst for the wakee's whole
+ * run.  Otherwise the wakee preempts: it answers before the waker
+ * blocks, which spares the waker a sleep and a wakeup.  Every 16th
+ * such wake (the explore counter wrapping) waits instead, so that the
+ * waker is still seen doing what it would anyway.  A preempting
+ * wakee's wake is not learned from, liar's or not: what the waker does
+ * next is then not its own choice.
+ */
+static bool poc_sync_wakee_waits(struct rq *rq, struct task_struct *curr,
+				 struct task_struct *p, int wake_flags)
+{
+	struct poc_sync *ps = &curr->poc_sync;
+
+	if (!(wake_flags & WF_SYNC) || curr != current || !in_task() ||
+	    !static_branch_likely(&poc_selector_active))
+		return false;
+	if (__this_cpu_read(poc_sync_noted) != p)
+		poc_sync_note_wake();
+	__this_cpu_write(poc_sync_noted, NULL);
+	if (static_branch_likely(&sched_poc_waker_yield) &&
+	    poc_sync_waker_trusted(curr) &&
+	    (poc_sync_waker_busy(curr) || !++ps->explore))
+		return true;
+	ps->on_waker_cpu = true;
+	return false;
+}
+
 #endif /* CONFIG_SCHED_POC_SELECTOR */

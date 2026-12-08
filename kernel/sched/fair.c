@@ -5123,6 +5123,10 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 static void set_next_buddy(struct sched_entity *se);
 
+#ifdef CONFIG_SCHED_POC_SELECTOR
+#include "poc_sync.h"
+#endif
+
 /*
  * The dequeue_task method is called before nr_running is
  * decreased. We remove the task from the rbtree and
@@ -5133,6 +5137,11 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	struct cfs_rq *cfs_rq;
 	struct sched_entity *se = &p->se;
 	int task_sleep = flags & DEQUEUE_SLEEP;
+
+#ifdef CONFIG_SCHED_POC_SELECTOR
+	if (flags & DEQUEUE_SLEEP)
+		poc_sync_note_sleep(p);
+#endif
 
 	if (task_sleep && rq->nr_running == 1)
 		flags |= DEQUEUE_IDLE;
@@ -6928,7 +6937,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target, int 
 
 #ifdef CONFIG_SCHED_POC_SELECTOR
 	/*
-	 * POC Selector fast path (Piece-Of-Cake idle CPU selector v2.6.3).
+	 * POC Selector fast path (Piece-Of-Cake idle CPU selector v3.0.2).
 	 *
 	 * Everything below only runs when CONFIG_SCHED_POC_SELECTOR is set
 	 * and the poc_selector_active static key is on.  p->recent_used_cpu
@@ -6964,8 +6973,10 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target, int 
 			    cpumask_test_cpu(recent_used_cpu,
 					     tsk_cpus_allowed(p)) &&
 			    (unsigned int)recent_used_cpu < nr_cpumask_bits &&
-			    is_idle_core(recent_used_cpu))
+			    poc_sync_recent_ok() && is_idle_core(recent_used_cpu)) {
+				poc_commit_cpu(recent_used_cpu);
 				return recent_used_cpu;
+			}
 
 			/*
 			 * Fast-path the target CPU itself, avoiding the RCU
@@ -6985,8 +6996,10 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target, int 
 
 			if (is_idle_core(target) &&
 			    asym_fits_cpu(poc_task_util, poc_util_min,
-					  poc_util_max, target))
+					  poc_util_max, target)) {
+				poc_commit_cpu(target);
 				return target;
+			}
 		}
 
 		/*
@@ -6998,45 +7011,53 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target, int 
 		 * out on any asymmetry).
 		 */
 		{
-			struct sched_domain_shared *sd_share =
-				rcu_dereference(per_cpu(sd_llc_shared, target));
+			int poc_cpu = poc_select_idle_sibling(p, prev, target,
+							       recent_used_cpu);
 
-			if (sd_share && likely(sd_share->poc_fast_eligible)) {
-				int poc_cpu = select_idle_cpu_poc(target, prev,
-						recent_used_cpu, sync,
-						sd_share,
-						tsk_cpus_allowed(p));
+			if (poc_cpu >= 0)
+				return poc_cpu;
 
-				if (poc_cpu >= 0)
-					return poc_cpu;
-
-				/*
-				 * POC returns -2 when the SIS_UTIL overload
-				 * gate fires (smt_fallback=0 only).  POC has
-				 * already checked prev's SMT sibling (Level 4)
-				 * and decided broader search is not worthwhile.
-				 * CFS would reach the same conclusion, so skip
-				 * select_idle_smt/select_idle_cpu.
-				 *
-				 * POC returns -1 for Level 0 saturation (no idle
-				 * CPUs in bitmap), but CFS may still find
-				 * sched_idle CPUs, so we must NOT skip CFS in
-				 * that case.
-				 */
-				if (poc_cpu == -2)
-					goto give_up;
-			} else {
-				/*
-				 * poc_selector_active is off — POC is either
-				 * disabled by sysctl or suppressed while scx
-				 * is running.  If an scx scheduler called us,
-				 * flip poc_selector_skip and schedule a
-				 * workqueue item to re-enable POC with bitmap
-				 * resync.  (No-op without CONFIG_SCHED_CLASS_EXT.)
-				 */
-				poc_check_skip_fallback();
-			}
+			/*
+			 * POC returns -2 when the SIS_UTIL overload
+			 * gate fires (smt_fallback=0 only).  POC has
+			 * already checked prev's SMT sibling (Level 4)
+			 * and decided broader search is not worthwhile.
+			 * CFS would reach the same conclusion, so skip
+			 * select_idle_smt/select_idle_cpu.
+			 *
+			 * POC returns -1 for Level 0 saturation (no idle
+			 * CPUs in bitmap), but CFS may still find
+			 * sched_idle CPUs, so we must NOT skip CFS in
+			 * that case.
+			 */
+			if (poc_cpu == -2)
+				goto give_up;
 		}
+
+		/*
+		 * A WF_SYNC waker about to sleep frees its core: place
+		 * the wakee on a fully idle target.  Only reached when
+		 * early_select is off (POC handled target itself) or the
+		 * target core was not fully idle at the early check.
+		 */
+		if (sync && is_idle_core(target) &&
+		    asym_fits_cpu(poc_task_util, poc_util_min,
+				  poc_util_max, target)) {
+			poc_commit_cpu(target);
+			return target;
+		}
+
+		/*
+		 * prev is cache-affine and idle: prefer it over a colder
+		 * POC pick.  (When early_select is on this was already
+		 * taken at the top; only reached for non-idle-core prev
+		 * or when early_select is off.)
+		 */
+		if (prev != target && cpus_share_cache(prev, target) &&
+		    (available_idle_cpu(prev) || sched_idle_cpu(prev)) &&
+		    asym_fits_cpu(poc_task_util, poc_util_min,
+				  poc_util_max, prev))
+			return prev;
 
 		poc_count(POC_FALLBACK);
 	}
@@ -7145,6 +7166,11 @@ give_up:
 	    rt_task(cpu_rq(target)->curr) &&
 	    prev != target && !rt_task(cpu_rq(prev)->curr))
 		return prev;
+
+	if ((unsigned int)recent_used_cpu < nr_cpumask_bits)
+		return recent_used_cpu;
+
+	target = poc_last_resort(prev, target);
 #endif
 
 	return target;
@@ -8009,8 +8035,16 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int sd_flag, int wake_f
 	}
 
 	if (!sd) {
-		if (sd_flag & SD_BALANCE_WAKE) /* XXX always ? */
+		if (sd_flag & SD_BALANCE_WAKE) { /* XXX always ? */
+#ifdef CONFIG_SCHED_POC_SELECTOR
+		if (static_branch_likely(&poc_selector_active)) {
+			new_cpu = poc_select_wake_cpu(p, prev_cpu, new_cpu, sync);
+		} else
+#endif
+		{
 			new_cpu = select_idle_sibling(p, prev_cpu, new_cpu, sync);
+		}
+		}
 
 	} else {
 		new_cpu = find_idlest_cpu(sd, p, cpu, prev_cpu, sd_flag);
@@ -8161,6 +8195,11 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
 	int scale = cfs_rq->nr_running >= sched_nr_latency;
 	int next_buddy_marked = 0;
+
+#ifdef CONFIG_SCHED_POC_SELECTOR
+	if (poc_sync_wakee_waits(rq, curr, p, wake_flags))
+		return;
+#endif
 
 	if (unlikely(se == pse))
 		return;

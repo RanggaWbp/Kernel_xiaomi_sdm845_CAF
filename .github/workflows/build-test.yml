@@ -464,7 +464,7 @@ jobs:
             # TWRP ERROR 1 before the script runs. Dash only, no brackets.
             sed -i "s/kernel.string=.*/kernel.string=TanpaNama Kernel ${BRANCH} for $DEVICE - ${VARIANT_UC}/" out/img/anykernel.sh
             sed -i "s|## Kernel xiaomi sdm845.*|## Kernel xiaomi sdm845 (CAF 4.9.337) by RanggaWbp|" out/img/anykernel.sh
-            sed -i "s|## Features:.*|## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex|" out/img/anykernel.sh
+            sed -i "s|## Features:.*|## Features: BakaSU + SUSFS + NoMount + BBG + DroidSpaces + ReKernel + NTSYNC + BORE + ADIOS + MGLRU + LZ4 + LZ4KD + LE9UO + Re-swappiness + BBRv3 + POC Selector + Reflex + VPNHide Next|" out/img/anykernel.sh
             # Same class of failure as above, caught before zipping: TWRP only
             # reports "Updater process ended with ERROR: 1" with no line number,
             # so a syntax error has to be caught here instead of in the field.
@@ -514,11 +514,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bakasu-test-${{ inputs.device }}-v${{ github.run_number }}
-          # Only the flashable zip and its short changelog. Uploading out/ here
-          # pushed ~2.6 GB of object files and vmlinux per device for no reason.
-          path: |
-            artifacts/*.zip
-            artifacts/CHANGELOG.txt
-            artifacts/BKSU_VERSION.txt
+          # Only the flashable zip(s). Uploading the changelog/version files
+          # alongside the zips made upload-artifact keep the artifacts/
+          # directory as the common ancestor, so the download wrapped the
+          # flashable zips inside a folder that then had to be extracted
+          # twice. The metadata is already in the step summary above.
+          path: artifacts/*.zip
           retention-days: 7
           if-no-files-found: error

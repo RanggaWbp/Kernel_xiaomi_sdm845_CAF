@@ -3103,6 +3103,10 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->last_cpu_deselected_ts	= 0;
 
 	INIT_LIST_HEAD(&p->se.group_node);
+#ifdef CONFIG_SCHED_POC_SELECTOR
+	/* no history yet: treat the new task's sync wakes as lies until proven */
+	p->poc_sync = POC_SYNC_INIT;
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	p->se.cfs_rq			= NULL;
@@ -4431,6 +4435,9 @@ static void __sched notrace __schedule(bool preempt)
 		update_task_ravg(next, rq, PICK_NEXT_TASK, wallclock, 0);
 		rq->nr_switches++;
 		rq->curr = next;
+#ifdef CONFIG_SCHED_POC_SELECTOR
+		poc_sync_note_switch(prev, next);
+#endif
 		++*switch_count;
 
 		trace_sched_switch(preempt, prev, next);
@@ -8340,6 +8347,9 @@ sd_init(struct sched_domain_topology_level *tl,
 		       sizeof(sd->shared->poc_idle_cores));
 		atomic64_set(&sd->shared->poc_idle_cores_mask, 0);
 #endif
+		/* v3.0.2 lazy-commit state starts fully idle, nothing pending */
+		atomic64_set(&sd->shared->poc_busy_mask, 0);
+		atomic64_set(&sd->shared->poc_pending, 0);
 
 		/* Build LLC member bitmask for reader-side aggregation */
 		for_each_cpu(cpu_iter, sched_domain_span(sd)) {

@@ -124,7 +124,7 @@ ui_print " BBG          baseband memory guard"
 ui_print " DroidSpaces  app sandbox containers"
 ui_print " ReKernel     tombstone netlink server"
 ui_print " NTSYNC       nt sync driver"
-ui_print " VPNHide      per-UID VPN hiding"
+ui_print " VPNHide Next  per-UID VPN hiding"
 ui_print "--------------------------------------------------------"
 # Reflex is built-in but NOT the default governor; stock schedutil is the
 # default (CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL). ADIOS is a kernel default
