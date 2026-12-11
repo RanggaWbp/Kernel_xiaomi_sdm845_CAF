@@ -1,0 +1,2 @@
+/* Empty by default: the OC GPU table in sdm845-v2.dtsi stands. CI writes
+ * #include "dt-variants/gpu-normal.dtsi" for the normal pack. */

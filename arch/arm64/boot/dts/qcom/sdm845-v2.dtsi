@@ -696,3 +696,13 @@
 			    0x00 0x23c /* CHG_CTRL2 */
 			    0x22 0x210>; /* PWR_CTRL1 */
 };
+
+/*
+ * GPU scenario switch (oc / normal). CI overwrites the contents of the
+ * file included below before "make dtbs"; the normal pack includes
+ * dt-variants/gpu-normal.dtsi (LineageOS pwrlevel table), the OC pack
+ * leaves it empty and the 820MHz table above stands. Included here, at
+ * the end of the v2 include chain, so only v2/v2.1 DTBs can be affected;
+ * v1 DTBs never see this node.
+ */
+#include "xiaomi-gpu-variant.dtsi"

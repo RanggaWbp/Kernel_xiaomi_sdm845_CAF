@@ -444,6 +444,20 @@ jobs:
             cp out/arch/arm64/boot/dts/qcom/sdm845*.dtb out/Image.gz-dtb/ 2>/dev/null || true
             cat out/Image.gz/Image.gz out/Image.gz-dtb/*.dtb > out/Image.gz-dtb/Image.gz-dtb
             ls -la out/Image.gz-dtb/Image.gz-dtb
+            # Second pack: same kernel, DTBs rebuilt with the LineageOS GPU
+            # pwrlevel table (max 710MHz). Both images ship in the one zip;
+            # anykernel.sh prompts with the volume keys at flash time and
+            # renames the chosen one to Image.gz-dtb before write_boot.
+            printf '#include "dt-variants/gpu-normal.dtsi"\n' > arch/arm64/boot/dts/qcom/xiaomi-gpu-variant.dtsi
+            rm -f out/arch/arm64/boot/dts/qcom/${DEVICE}*.dtb out/arch/arm64/boot/dts/qcom/sdm845*.dtb
+            $KMAKE dtbs
+            rm -rf out/Image.gz-dtb-normal && mkdir -p out/Image.gz-dtb-normal
+            cp out/arch/arm64/boot/dts/qcom/${DEVICE}*.dtb out/Image.gz-dtb-normal/ 2>/dev/null || true
+            cp out/arch/arm64/boot/dts/qcom/sdm845*.dtb out/Image.gz-dtb-normal/ 2>/dev/null || true
+            cat out/Image.gz/Image.gz out/Image.gz-dtb-normal/*.dtb > out/Image.gz-dtb-normal/Image.gz-dtb-normal
+            python3 scripts/check_device_dtb.py out/Image.gz-dtb-normal/Image.gz-dtb-normal ${DEVICE} "$VARIANT"
+            # Restore the empty switch so nothing downstream rebuilds dirty.
+            printf '/* Empty by default: the OC GPU table in sdm845-v2.dtsi stands. CI writes\n * %s for the normal pack. */\n' '#include "dt-variants/gpu-normal.dtsi"' > arch/arm64/boot/dts/qcom/xiaomi-gpu-variant.dtsi
             # Fails if the DTB carries an fstab that does not match this variant.
             python3 scripts/check_device_dtb.py out/Image.gz-dtb/Image.gz-dtb $DEVICE "$VARIANT"
             # The AnyKernel3 tree is left clean; every edit happens in out/img so
@@ -469,7 +483,10 @@ jobs:
             # reports "Updater process ended with ERROR: 1" with no line number,
             # so a syntax error has to be caught here instead of in the field.
             sh -n out/img/anykernel.sh || { echo "::error::anykernel.sh fails sh -n after templating"; exit 1; }
-            cp out/Image.gz-dtb/Image.gz-dtb out/img/Image.gz-dtb
+            # Default image at the zip root is Normal; OC is the side file
+            # the installer renames over it only on VolUP.
+            cp out/Image.gz-dtb-normal/Image.gz-dtb-normal out/img/Image.gz-dtb
+            cp out/Image.gz-dtb/Image.gz-dtb out/img/Image.gz-dtb-oc
             ZIP_NAME="BakaSU-SUSFS-$DEVICE-${VARIANT_UC}-v${RUN_ID}-$(date +%Y%m%d).zip"
             ( cd out/img && zip -r9 "$GITHUB_WORKSPACE/artifacts/$ZIP_NAME" . )
             unzip -l "artifacts/$ZIP_NAME" | tail -n 12

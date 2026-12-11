@@ -1,0 +1,83 @@
+/*
+ * GPU pwrlevel table -- NORMAL (LineageOS lineage-22.2 values).
+ *
+ * This fragment is the "normal" scenario the installer prompt offers at
+ * flash time. It is included only for the second DTB pack of every CI
+ * variant (see the "Build + pack" step in .github/workflows/build.yml);
+ * the first pack ships without it and carries the stock OC table.
+ *
+ * Values are copied verbatim from LineageOS android_kernel_xiaomi_sdm845
+ * branch lineage-22.2, arch/arm64/boot/dts/qcom/sdm845-v2.dtsi
+ * (commit aa8adfe9bf212c6e93238a86980b4024da4f819a):
+ *
+ *   level  freq       bus-freq  bus-min  bus-max
+ *   0      710MHz     12        12       12
+ *   1      675MHz     12        10       12
+ *   2      596MHz     10         9       12
+ *   3      520MHz      9         8       11
+ *   4      414MHz      8         7        9
+ *   5      342MHz      6         5        7
+ *   6      257MHz      4         3        5   <- initial-pwrlevel
+ *   7        0MHz      0         0        0
+ *
+ * Why levels 8/9 exist below: our sdm845-v2.dtsi has ten levels (the OC
+ * table adds 820MHz at level 0 and 180MHz at level 8), and dtc cannot
+ * delete a child node from an included fragment -- properties merge,
+ * nodes do not disappear. So the two extra levels are neutralised here
+ * instead of removed: level 8 repeats level 6's 257MHz (harmless, it
+ * sits below the default and the governor never targets past it in this
+ * scenario because initial-pwrlevel is 6), and level 9 stays the 0MHz
+ * off level. The effective table the KGSL driver builds from this DTB
+ * is exactly the Lineage table above: max 710MHz, default 257MHz.
+ *
+ * Scope: v2 / v2.1 DTBs only. This fragment is included at the end of
+ * sdm845-v2.dtsi, so v1 DTBs (sdm845-gpu.dtsi, max 600MHz) are untouched
+ * -- on a v1 device both installer choices flash the same GPU table.
+ *
+ * ponytail: if a future table needs a level count dtc cannot merge
+ * away, the upgrade path is a separate .dts per scenario, not a
+ * fragment. The prompt/choice plumbing does not change.
+ */
+
+&msm_gpu {
+	qcom,initial-pwrlevel = <6>;
+
+	qcom,gpu-pwrlevels {
+		qcom,gpu-pwrlevel@0 {
+			qcom,gpu-freq = <710000000>;
+		};
+
+		qcom,gpu-pwrlevel@1 {
+			qcom,gpu-freq = <675000000>;
+			qcom,bus-min = <10>;
+		};
+
+		qcom,gpu-pwrlevel@2 {
+			qcom,gpu-freq = <596000000>;
+		};
+
+		qcom,gpu-pwrlevel@3 {
+			qcom,gpu-freq = <520000000>;
+		};
+
+		qcom,gpu-pwrlevel@4 {
+			qcom,gpu-freq = <414000000>;
+		};
+
+		qcom,gpu-pwrlevel@5 {
+			qcom,gpu-freq = <342000000>;
+		};
+
+		qcom,gpu-pwrlevel@6 {
+			qcom,gpu-freq = <257000000>;
+		};
+
+		qcom,gpu-pwrlevel@8 {
+			/* was 180MHz in the OC table; neutralised, see header */
+			qcom,gpu-freq = <257000000>;
+			qcom,bus-freq = <4>;
+			qcom,bus-min = <3>;
+			qcom,bus-max = <5>;
+		};
+	};
+};

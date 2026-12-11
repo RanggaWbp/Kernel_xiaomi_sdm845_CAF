@@ -11,7 +11,7 @@
 # is silently ignored: $BLOCK stays empty, setup_ak's "case $BLOCK" falls into
 # the *) branch with an empty parttype, the by-name loops match nothing, and
 # it dies with "Unable to determine  partition. Aborting..." (empty $BLOCK).
-# 
+#
 # 1 (not 0) so update-binary's do_devicecheck() actually runs: it compares
 # device.name1-6 against ro.product.device / ro.build.product /
 # ro.product.vendor.device / ro.vendor.product.device and prints the matched
@@ -96,7 +96,7 @@ PATCH_VBMETA_FLAG=auto;
 #   - every row says what the feature DOES, not that it exists: all of
 #     them are compiled in, so a status column would carry no information
 ui_print "--------------------------------------------------------"
-ui_print " TanpaNama Kernel 4.9.337 (CAF) Xiaomi SDM845"
+ui_print " TanpaNama Kernel 4.9.337 Xiaomi SDM845"
 # Author and build date. __BUILD_DATE__ is substituted by
 # .github/workflows/build.yml (same mechanism as __VARIANT__) with the
 # date the image was actually built, so the banner identifies the build
@@ -105,7 +105,7 @@ ui_print " TanpaNama Kernel 4.9.337 (CAF) Xiaomi SDM845"
 # silent. Keep this line short: the date is d.m.yyyy, no spaces.
 ui_print " by RanggaWbp __BUILD_DATE__"
 ui_print " Device $(getprop ro.product.device)"
-ui_print " Variant __VARIANT__"
+ui_print " Variant $(printf %s __VARIANT__ | tr a-z A-Z)"
 ui_print "--------------------------------------------------------"
 ui_print " BORE         scheduler latency, burst wakeups"
 ui_print " POC Selector idle CPU picker"
@@ -124,22 +124,56 @@ ui_print " BBG          baseband memory guard"
 ui_print " DroidSpaces  app sandbox containers"
 ui_print " ReKernel     tombstone netlink server"
 ui_print " NTSYNC       nt sync driver"
-ui_print " VPNHide Next  per-UID VPN hiding"
-ui_print "--------------------------------------------------------"
-# Reflex is built-in but NOT the default governor; stock schedutil is the
-# default (CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL). ADIOS is a kernel default
-# (CONFIG_DEFAULT_ADIOS), but /vendor/etc/init/hw/init.qcom.power.rc
-# rewrites scaling_governor to schedutil on cpu0/cpu4 at every boot, and
-# /vendor/etc/init/hw/init.qcom.rc rewrites sda/sdf to cfq.
-# On a stock vendor image the runtime value is therefore not guaranteed.
-ui_print " Default governor: stock schedutil (Reflex built-in, selectable)"
-ui_print " tcp_congestion_control: bbr3"
-# LZ4KD is built in so "lz4kdr" appears in /sys/block/zram0/comp_algorithm,
-# but LZ4 stays the default compressor. Pick it by hand from Franco Kernel
-# Manager (or by writing the name before init starts), not by flashing this.
-ui_print " LZ4KD is selectable; LZ4 stays default"
+ui_print " VPNHide Next per-UID VPN hiding"
 ui_print "--------------------------------------------------------"
 ## end properties
+
+# GPU scenario prompt (oc / normal), asked at flash time.
+#
+# The zip ships TWO kernel images at its root: Image.gz-dtb (Normal,
+# the LineageOS table, max 710MHz, chosen by default) and
+# Image.gz-dtb-oc (the stock table with the 820MHz level).
+# ak3-core.sh's flash_boot() picks the
+# first name it finds from a fixed list, so the choice has to be made
+# by renaming the selected file to Image.gz-dtb BEFORE write_boot.
+# Volume UP = OC, Volume DOWN = Normal (default).
+#
+# Event codes from /dev/input/event* (getevent -l):
+#   EV_KEY = 1, KEY_VOLUMEUP = 115, KEY_VOLUMEDOWN = 114
+# value is 1 on press, 0 on release. We only accept presses, and the
+# read is bounded: an unanswered prompt (no buttons / non-interactive
+# flash) falls through to Normal instead of hanging the install.
+#
+# ponytail: busybox getevent line-parsing is string matching, not a
+# structured API. If the output format ever changes the prompt breaks
+# silently to the Normal default -- safe failure direction, no hang, and
+# the printed choice line below shows what was actually flashed.
+gpu_choice_ui() { ui_print " $1"; }
+if [ -f Image.gz-dtb-oc ]; then
+  gpu_choice_ui "--------------------------------------------------------"
+  gpu_choice_ui " VolUp          OC     820MHz"
+  gpu_choice_ui " VolDown        Normal 710MHz"
+  gpu_choice_ui " No key (10s)   Normal 710MHz"
+  gpu_choice=""
+  gpu_t=0
+  while [ "$gpu_t" -lt 10 ]; do
+    gpu_ev=$(timeout 1 getevent -l 2>/dev/null | grep -m1 -E 'KEY_VOLUME(UP|DOWN)' || true)
+    case "$gpu_ev" in
+      *KEY_VOLUMEUP*DOWN*)
+        gpu_choice="oc"; break ;;
+      *KEY_VOLUMEDOWN*value\ 1*)
+        gpu_choice="normal"; break ;;
+    esac
+    gpu_t=$((gpu_t + 1))
+  done
+  if [ "$gpu_choice" = "oc" ]; then
+    mv -f Image.gz-dtb-oc Image.gz-dtb
+    gpu_choice_ui " GPU OC selected (820MHz)"
+  else
+    gpu_choice_ui " GPU Normal selected (710MHz)"
+  fi
+  gpu_choice_ui "--------------------------------------------------------"
+fi
 
 dump_boot
 write_boot
