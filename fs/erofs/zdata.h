@@ -68,11 +68,26 @@ struct z_erofs_pcluster {
 	/* I: compression algorithm format */
 	unsigned char algorithmformat;
 
+	/* I: offset in first compressed page (ztailpacking inline) */
+	unsigned short pageofs_in;
+
+	/* I: size of tailpacked compressed data; 0 = not inline */
+	unsigned int tailpacking_size;
+
+	/* I: device id for multi-device images (chunked) */
+	unsigned short device_id;
+
 	/* A: compressed pages (can be cached or inplaced pages) */
 	struct page *compressed_pages[];
 };
 
 #define z_erofs_primarycollection(pcluster) (&(pcluster)->primary_collection)
+
+/* ztailpacking: compressed data is inline in metadata, not on disk */
+static inline bool z_erofs_is_inline_pcluster(struct z_erofs_pcluster *pcl)
+{
+	return pcl->tailpacking_size != 0;
+}
 
 /* let's avoid the valid 32-bit kernel addresses */
 
@@ -93,13 +108,6 @@ struct z_erofs_decompressqueue {
 		struct work_struct work;
 	} u;
 };
-
-#define MNGD_MAPPING(sbi)	((sbi)->managed_cache->i_mapping)
-static inline bool erofs_page_is_managed(const struct erofs_sb_info *sbi,
-					 struct page *page)
-{
-	return page->mapping == MNGD_MAPPING(sbi);
-}
 
 #define Z_EROFS_ONLINEPAGE_COUNT_BITS   2
 #define Z_EROFS_ONLINEPAGE_COUNT_MASK   ((1 << Z_EROFS_ONLINEPAGE_COUNT_BITS) - 1)

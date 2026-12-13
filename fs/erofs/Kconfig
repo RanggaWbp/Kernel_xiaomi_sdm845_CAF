@@ -76,3 +76,33 @@ config EROFS_FS_ZIP
 
 	  If you don't want to enable compression feature, say N.
 
+
+config EROFS_FS_CLUSTER_PAGE_LIMIT
+	int "EROFS Cluster Pages Hard Limit"
+	depends on EROFS_FS_ZIP
+	range 1 256
+	default "1"
+	help
+	  Indicates maximum # of pages of a compressed
+	  physical cluster.
+
+	  For example, if files in a image were compressed
+	  into 8k-unit, hard limit should not be configured
+	  less than 2. Otherwise, the image will be refused
+	  to mount on this kernel.
+
+config EROFS_FS_ZIP_LZMA
+	bool "EROFS LZMA compressed data support"
+	depends on EROFS_FS_ZIP
+	depends on XZ_DEC_MICROLZMA
+	default n
+	help
+	  Saying Y here includes support for reading EROFS file systems
+	  containing LZMA compressed data, specifically called microLZMA.
+
+	  NOTE: CONFIG_XZ_DEC_MICROLZMA does not exist in this 4.9 tree
+	  (lib/xz has only XZ_DEC/LZMA2/BCJ), so this option stays
+	  invisible/unselectable until a microlzma formatter backport
+	  lands. decompressor_lzma.c is intentionally not ported.
+
+	  If unsure, say N.
