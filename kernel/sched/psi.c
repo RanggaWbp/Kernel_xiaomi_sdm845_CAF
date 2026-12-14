@@ -34,7 +34,9 @@
  * delayed on that resource such that nobody is advancing and the CPU
  * goes idle. This leaves both workload and CPU unproductive.
  *
- * (Naturally, the FULL state doesn't exist for the CPU resource.)
+ * (Naturally, the FULL state doesn't exist for the CPU resource
+ * at the system level, but exists at the cgroup level: all
+ * non-idle tasks in the cgroup are delayed on the CPU resource.)
  *
  *	SOME = nr_delayed_tasks != 0
  *	FULL = nr_delayed_tasks != 0 && nr_running_tasks == 0
@@ -226,6 +228,16 @@ static bool test_state(unsigned int *tasks, enum psi_states state)
 		return tasks[NR_MEMSTALL] && !tasks[NR_RUNNING];
 	case PSI_CPU_SOME:
 		return tasks[NR_RUNNING] > 1;
+	case PSI_CPU_FULL:
+		/*
+		 * Upstream: runnable tasks && !oncpu. 4.9 has no
+		 * TSK_ONCPU (psi_task_switch out of scope) and counts
+		 * the on-CPU task in NR_RUNNING, so NR_RUNNING==1
+		 * here means queued-only with nothing productive
+		 * on-CPU. Undefined at system level, meaningful
+		 * per-cgroup.
+		 */
+		return tasks[NR_RUNNING] == 1;
 	case PSI_NONIDLE:
 		return tasks[NR_IOWAIT] || tasks[NR_MEMSTALL] ||
 			tasks[NR_RUNNING];
@@ -665,6 +677,14 @@ static void record_times(struct psi_group_cpu *groupc, int cpu,
 	if (groupc->state_mask & (1 << PSI_CPU_SOME))
 		groupc->times[PSI_CPU_SOME] += delta;
 
+	/*
+	 * 4.9 CPU SOME counts the on-CPU task, so CPU FULL (==1
+	 * queued-only) is disjoint from SOME, unlike upstream
+	 * where FULL is nested in SOME. Accumulate independently.
+	 */
+	if (groupc->state_mask & (1 << PSI_CPU_FULL))
+		groupc->times[PSI_CPU_FULL] += delta;
+
 	if (groupc->state_mask & (1 << PSI_NONIDLE))
 		groupc->times[PSI_NONIDLE] += delta;
 }
@@ -953,7 +973,7 @@ int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
 		group->avg_next_update = update_averages(group, now);
 	mutex_unlock(&group->avgs_lock);
 
-	for (full = 0; full < 2 - (res == PSI_CPU); full++) {
+	for (full = 0; full < 2; full++) {
 		unsigned long avg[3];
 		u64 total;
 		int w;
