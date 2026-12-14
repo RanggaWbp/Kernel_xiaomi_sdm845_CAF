@@ -49,6 +49,7 @@
 #include "xattr.h"
 #include "acl.h"
 #include "mballoc.h"
+#include "fsmap.h"	/* Needed for trace points definition (struct ext4_fsmap) */
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/ext4.h>
