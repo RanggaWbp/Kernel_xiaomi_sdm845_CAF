@@ -121,7 +121,7 @@ jobs:
         run: |
           sudo -S -p '' apt-get update
           sudo -S -p '' apt-get install -y bc bison build-essential ccache cpio curl flex \
-            git libssl-dev libelf-dev libxml2 make python3 rsync zip zstd
+            git libssl-dev libelf-dev libxml2 make python3 rsync zip zstd lld
 
       - name: Free disk space
         run: |
@@ -252,6 +252,27 @@ jobs:
           # WireGuard must be BUILT IN (=y, not =m): the AK3 zip ships only
           # Image.gz-dtb, so a .ko would never reach the device.
           grep -q 'CONFIG_WIREGUARD=y' out/.config || echo 'CONFIG_WIREGUARD=y' >> out/.config
+          # ThinLTO smoke (CLO port 73044321): no device defconfig pins
+          # LTO, so inject here or CI never compiles the THIN path.
+          # Appends land after olddefconfig, so every `select`ed symbol
+          # (LTO_CLANG/LTO/THIN_ARCHIVES/LD_DEAD_CODE_DATA_ELIMINATION)
+          # is appended explicitly and gated with check_symbol.
+          grep -q 'CONFIG_LTO_CLANG_THIN=y' out/.config || echo 'CONFIG_LTO_CLANG_THIN=y' >> out/.config
+          grep -q 'CONFIG_LTO_CLANG=y' out/.config || echo 'CONFIG_LTO_CLANG=y' >> out/.config
+          grep -q 'CONFIG_LTO=y' out/.config || echo 'CONFIG_LTO=y' >> out/.config
+          grep -q 'CONFIG_THIN_ARCHIVES=y' out/.config || echo 'CONFIG_THIN_ARCHIVES=y' >> out/.config
+          grep -q 'CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y' out/.config || echo 'CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y' >> out/.config
+          sed -i 's/^CONFIG_LTO_NONE=y$/# CONFIG_LTO_NONE is not set/' out/.config
+          sed -i 's/^CONFIG_LTO_CLANG_FULL=y$/# CONFIG_LTO_CLANG_FULL is not set/' out/.config
+          # Probe ThinLTO toolchain in the ZyCromerZ tarball before make
+          # burns build minutes on a missing ld.lld (DAG t4 step 4).
+          for b in ld.lld llvm-ar llvm-nm; do
+            if command -v "$b" >/dev/null 2>&1; then
+              echo "OK: $b -> $("$b" --version 2>/dev/null | head -n1)"
+            else
+              echo "MISSING: $b"
+            fi
+          done
 
       - name: Validate critical config symbols
         run: |
@@ -295,6 +316,11 @@ jobs:
           check_symbol "CONFIG_ANON_MIN_RATIO" "y"
           check_symbol "CONFIG_ZRAM" "y"
           check_symbol "CONFIG_WIREGUARD" "y"
+          check_symbol "CONFIG_LTO_CLANG_THIN" "y"
+          check_symbol "CONFIG_LTO_CLANG" "y"
+          check_symbol "CONFIG_LTO" "y"
+          check_symbol "CONFIG_THIN_ARCHIVES" "y"
+          check_symbol "CONFIG_LD_DEAD_CODE_DATA_ELIMINATION" "y"
           check_symbol "CONFIG_TCP_CONG_ADVANCED" "y"
           check_symbol "CONFIG_TCP_CONG_BBR3" "y"
           check_symbol "CONFIG_DEFAULT_BBR3" "y"

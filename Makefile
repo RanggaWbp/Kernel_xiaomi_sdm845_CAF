@@ -653,10 +653,24 @@ export CFLAGS_GCOV CFLAGS_KCOV
 # Make toolchain changes before including arch/$(SRCARCH)/Makefile to ensure
 # ar/cc/ld-* macros return correct values.
 ifdef CONFIG_LTO_CLANG
+ifdef CONFIG_LTO_CLANG_THIN
+# ThinLTO links with LLD directly (no GNU gold / LLVMgold plug-in), and
+# LD for vmlinux_link. LLD ThinLTO options ride on LDFLAGS so they reach
+# ld.lld via scripts/link-vmlinux.sh (${LD} ${LDFLAGS}) and module links.
+# ponytail: bare host `ld.lld`, not $(CROSS_COMPILE)ld.lld — the ZyCromerZ
+# tarball ships no <triple>-ld.lld wrapper (CI 49286723058 MISSING). LLD
+# picks the aarch64 emulation from the input objects. Upgrade path: use
+# $(CROSS_COMPILE)ld.lld again if the toolchain starts shipping one.
+LDFINAL_vmlinux := $(LD)
+LD			:= ld.lld
+LDFLAGS		+= -mllvm -import-instr-limit=5
+LDFLAGS		+= --thinlto-cache-dir=$(objtree)/.thinlto-cache
+else
 # use GNU gold with LLVMgold for LTO linking, and LD for vmlinux_link
 LDFINAL_vmlinux := $(LD)
 LD		:= $(LDGOLD)
 LDFLAGS		+= -plugin LLVMgold.so
+endif
 # use llvm-ar for building symbol tables from IR files, and llvm-dis instead
 # of objdump for processing symbol versions and exports
 LLVM_AR		:= llvm-ar
@@ -689,11 +703,24 @@ KBUILD_CFLAGS	+= $(call cc-option,-fdata-sections,)
 endif
 
 ifdef CONFIG_LTO_CLANG
-lto-clang-flags	:= -flto -fvisibility=hidden
+ifdef CONFIG_LTO_CLANG_THIN
+# -fvisibility=default on arm64: -fvisibility=hidden breaks EXPORT_SYMBOL
+# (__ksymtab_* R_AARCH64_ABS64 against local symbols) under LLD on 4.9.
+CC_FLAGS_LTO := -flto=thin -fsplit-lto-unit
+else
+CC_FLAGS_LTO := -flto
+endif
+
+ifeq ($(SRCARCH),x86)
+CC_FLAGS_LTO	+= -fvisibility=hidden
+else
+CC_FLAGS_LTO	+= -fvisibility=default
+endif
+lto-clang-flags	:= $(CC_FLAGS_LTO)
 
 # allow disabling only clang LTO where needed
 DISABLE_LTO_CLANG := -fno-lto -fvisibility=default
-export DISABLE_LTO_CLANG
+export DISABLE_LTO_CLANG CC_FLAGS_LTO
 endif
 
 ifdef CONFIG_LTO
@@ -1200,12 +1227,27 @@ PHONY += prepare-compiler-check
 prepare-compiler-check: FORCE
 # Make sure we're using a supported toolchain with LTO_CLANG
 ifdef CONFIG_LTO_CLANG
+ifdef CONFIG_LTO_CLANG_THIN
+  ifneq ($(call clang-ifversion, -ge, 1100, y), y)
+	@echo Cannot use CONFIG_LTO_CLANG_THIN: requires clang 11.0 or later >&2 && exit 1
+  endif
+  ifneq ($(shell $(LD) --version 2>/dev/null | grep -qi LLD && echo y), y)
+	@echo "Cannot use CONFIG_LTO_CLANG_THIN: requires LLD (ld.lld)" >&2 && exit 1
+  endif
+  ifneq ($(shell llvm-ar --help 2>/dev/null | head -n 1 | grep -qi llvm && echo y), y)
+	@echo Cannot use CONFIG_LTO_CLANG_THIN: requires llvm-ar >&2 && exit 1
+  endif
+  ifneq ($(shell llvm-nm --help 2>/dev/null | head -n 1 | grep -qi llvm && echo y), y)
+	@echo Cannot use CONFIG_LTO_CLANG_THIN: requires llvm-nm >&2 && exit 1
+  endif
+else
   ifneq ($(call clang-ifversion, -ge, 0500, y), y)
 	@echo Cannot use CONFIG_LTO_CLANG: requires clang 5.0 or later >&2 && exit 1
   endif
   ifneq ($(call gold-ifversion, -ge, 112000000, y), y)
 	@echo Cannot use CONFIG_LTO_CLANG: requires GNU gold 1.12 or later >&2 && exit 1
   endif
+endif
 endif
 # Make sure compiler supports LTO flags
 ifdef lto-flags
