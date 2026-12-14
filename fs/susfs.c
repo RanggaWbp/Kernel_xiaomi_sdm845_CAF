@@ -2614,6 +2614,13 @@ static int add_mark_on_inode(struct inode *inode, u32 mask,
 	return 0;
 }
 
+static void susfs_disable_sdcard_not_decrypted(void)
+{
+	SUSFS_LOGI("/sdcard is forcibly set decrypted\n");
+	if (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))
+		static_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);
+}
+
 static int susfs_sdcard_monitor_fn(void *data)
 {
 	struct cred *cred = prepare_creds();
@@ -2621,6 +2628,7 @@ static int susfs_sdcard_monitor_fn(void *data)
 
 	if (!cred) {
 		SUSFS_LOGE("failed to prepare creds!\n");
+		susfs_disable_sdcard_not_decrypted();
 		return -ENOMEM;
 	}
 
@@ -2629,6 +2637,7 @@ static int susfs_sdcard_monitor_fn(void *data)
 
 	if (!susfs_is_current_ksu_domain()) {
 		SUSFS_LOGE("domain is not ksu, exiting the thread\n");
+		susfs_disable_sdcard_not_decrypted();
 		return -EINVAL;
 	}
 
@@ -2643,12 +2652,22 @@ static int susfs_sdcard_monitor_fn(void *data)
 	g = fsnotify_alloc_group(&fsnotify_ops);
 #endif
 	if (IS_ERR(g)) {
+		SUSFS_LOGE("failed to alloc fsnotify group (%ld)\n", PTR_ERR(g));
+		susfs_disable_sdcard_not_decrypted();
 		return PTR_ERR(g);
 	}
 
 	ret = watch_one_dir(&g_watch);
 
 	SUSFS_LOGI("ret: %d\n", ret);
+	if (ret) {
+		struct fsnotify_group *grp = xchg(&g, NULL);
+
+		if (grp)
+			fsnotify_destroy_group(grp);
+		susfs_disable_sdcard_not_decrypted();
+		return ret;
+	}
 
 	return 0;
 }
@@ -2656,9 +2675,7 @@ static int susfs_sdcard_monitor_fn(void *data)
 void susfs_start_sdcard_monitor_fn(void) {
 	if (IS_ERR(kthread_run(susfs_sdcard_monitor_fn, NULL, "susfs_sdcard_monitor"))) {
 		SUSFS_LOGE("failed to create thread susfs_sdcard_monitor\n");
-		SUSFS_LOGI("/sdcard is forcibly set decrypted\n");
-		if (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))
-			static_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);
+		susfs_disable_sdcard_not_decrypted();
 	}
 }
 
