@@ -1,4 +1,5 @@
 #include "sched.h"
+#include "pelt.h"
 
 /*
  * idle-task scheduling class.
@@ -28,6 +29,7 @@ pick_next_task_idle(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
 {
 	put_prev_task(rq, prev);
 	update_idle_core(rq);
+	update_idle_rq_clock_pelt(rq);
 	schedstat_inc(rq->sched_goidle);
 	return rq->idle;
 }

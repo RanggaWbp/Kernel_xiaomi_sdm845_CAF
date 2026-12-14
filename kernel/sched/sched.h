@@ -1,3 +1,5 @@
+#ifndef _KERNEL_SCHED_INTERNAL_H
+#define _KERNEL_SCHED_INTERNAL_H
 
 #include <linux/sched.h>
 #include <linux/sched/sysctl.h>
@@ -510,7 +512,7 @@ struct cfs_rq {
 	unsigned long tg_load_avg_contrib;
 	unsigned long propagate_avg;
 #endif
-	atomic_long_t removed_load_avg, removed_util_avg;
+	atomic_long_t removed_load_avg, removed_util_avg, removed_runnable_avg;
 #ifndef CONFIG_64BIT
 	u64 load_last_update_time_copy;
 #endif
@@ -555,6 +557,13 @@ struct cfs_rq {
 
 	u64 throttled_clock, throttled_clock_task;
 	u64 throttled_clock_task_time;
+	u64 throttled_pelt_idle;
+#ifndef CONFIG_64BIT
+	u64 throttled_pelt_idle_copy;
+#endif
+	u64 throttled_clock_pelt;
+	u64 throttled_clock_pelt_time;
+	bool pelt_clock_throttled;
 	int throttled, throttle_count;
 	struct list_head throttled_list;
 #endif /* CONFIG_CFS_BANDWIDTH */
@@ -848,6 +857,15 @@ struct rq {
 	unsigned int clock_skip_update;
 	u64 clock;
 	u64 clock_task;
+	u64 clock_task_mult;
+	u64 clock_pelt;
+	unsigned long lost_idle_time;
+	u64 clock_pelt_idle;
+	u64 clock_idle;
+#ifndef CONFIG_64BIT
+	u64 clock_pelt_idle_copy;
+	u64 clock_idle_copy;
+#endif
 
 	atomic_t nr_iowait;
 
@@ -874,6 +892,10 @@ struct rq {
 
 	u64 rt_avg;
 	u64 age_stamp;
+	struct sched_avg avg_rt;
+	struct sched_avg avg_dl;
+	struct sched_avg avg_irq;
+	struct sched_avg avg_hw;
 	u64 idle_stamp;
 	u64 avg_idle;
 
@@ -1006,6 +1028,23 @@ DECLARE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
 #define cpu_curr(cpu)		(cpu_rq(cpu)->curr)
 #define raw_rq()		raw_cpu_ptr(&runqueues)
 
+#ifndef CONFIG_FAIR_GROUP_SCHED
+/* GROUP: rq_of() defined in fair.c; non-group consumers (core.c/idle.c via pelt.h) use this */
+static inline struct rq *rq_of(struct cfs_rq *cfs_rq)
+{
+	return container_of(cfs_rq, struct rq, cfs);
+}
+#endif
+#define task_of_sched(se)	container_of(se, struct task_struct, se)
+static inline struct cfs_rq *cfs_rq_of_sched(struct sched_entity *se)
+{
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	return se->cfs_rq;
+#else
+	return &task_rq(task_of_sched(se))->cfs;
+#endif
+}
+
 extern void update_rq_clock(struct rq *rq);
 
 static inline u64 __rq_clock_broken(struct rq *rq)
@@ -1024,6 +1063,36 @@ static inline u64 rq_clock_task(struct rq *rq)
 	lockdep_assert_held(&rq->lock);
 	return rq->clock_task;
 }
+
+/*
+ * u64_u32_load/u64_u32_store (upstream sched.h): on 64-bit plain access;
+ * on 32-bit sequenced via *_copy shadow. rq fields clock_pelt_idle,
+ * clock_idle, throttled_pelt_idle and their _copy counterparts below.
+ */
+#ifdef CONFIG_64BIT
+# define u64_u32_load_copy(var, copy)		var
+# define u64_u32_store_copy(var, copy, val)	(var = val)
+#else
+# define u64_u32_load_copy(var, copy)					\
+({\
+		u64 __val, __val_copy;\
+		do {\
+			__val_copy = copy;\
+			smp_rmb();\
+			__val = var;\
+		} while (__val != __val_copy);\
+		__val;\
+})
+# define u64_u32_store_copy(var, copy, val)				\
+do {\
+		typeof(val) __val = (val);\
+		var = __val;\
+		smp_wmb();\
+		copy = __val;\
+} while (0)
+#endif
+# define u64_u32_load(var)		u64_u32_load_copy(var, var##_copy)
+# define u64_u32_store(var, val)	u64_u32_store_copy(var, var##_copy, val)
 
 #define RQCF_REQ_SKIP	0x01
 #define RQCF_ACT_SKIP	0x02
@@ -3427,3 +3496,5 @@ static inline void sched_irq_work_queue(struct irq_work *work)
 		irq_work_queue_on(work, cpumask_any(cpu_online_mask));
 }
 #endif
+
+#endif /* _KERNEL_SCHED_INTERNAL_H */

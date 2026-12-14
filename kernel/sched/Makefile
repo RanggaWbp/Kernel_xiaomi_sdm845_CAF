@@ -16,6 +16,9 @@ CFLAGS_core.o := $(PROFILING) -fno-omit-frame-pointer
 endif
 
 obj-y += core.o loadavg.o clock.o cputime.o
+CFLAGS_fair.o += -std=gnu11 -Wno-declaration-after-statement
+CFLAGS_core.o += -std=gnu11 -Wno-declaration-after-statement
+CFLAGS_idle_task.o += -std=gnu11 -Wno-declaration-after-statement
 obj-y += idle_task.o fair.o rt.o deadline.o stop_task.o
 obj-$(CONFIG_SCHED_BORE) += bore.o
 obj-y += wait.o swait.o completion.o idle.o
