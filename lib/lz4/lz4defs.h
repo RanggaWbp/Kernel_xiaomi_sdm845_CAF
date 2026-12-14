@@ -35,18 +35,12 @@
  *	Sven Schmidt <4sschmid@informatik.uni-hamburg.de>
  */
 
-/* 4.9: <linux/unaligned.h> does not exist yet; asm/unaligned.h is the ABI */
-#include <asm/unaligned.h>
+#include <asm/unaligned.h> /* 4.9: no <linux/unaligned.h> yet */
 
 #include <linux/bitops.h>
-#include <linux/bug.h>		 /* BUILD_BUG_ON */
+#include <linux/bug.h>		 /* BUILD_BUG_ON (4.9: was dropped upstream, still needed) */
 #include <linux/string.h>	 /* memset, memcpy */
 #include <linux/lz4.h>
-
-/* 4.9 include/linux/lz4.h predates this symbol */
-#ifndef LZ4_DISTANCE_MAX
-#define LZ4_DISTANCE_MAX 65535
-#endif
 
 #define FORCE_INLINE __always_inline
 

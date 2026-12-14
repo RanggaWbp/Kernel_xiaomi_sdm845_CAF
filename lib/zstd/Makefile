@@ -1,18 +1,22 @@
-obj-$(CONFIG_ZSTD_COMPRESS) += zstd_compress.o
+# SPDX-License-Identifier: GPL-2.0+ OR BSD-3-Clause
+# 4.9 fase-1 (v6.18 decompress-only): compress/ (~7.6k lines) belum masuk.
+# ZSTD_COMPRESS di-gate BROKEN di lib/Kconfig; jangan hidupkan sebelum
+# fase-2 port compress/zstd_compress.c + turunannya dan port pemakai
+# (crypto/zstd.c, fs/f2fs/compress.c) ke API baru 1.5.7.
 obj-$(CONFIG_ZSTD_DECOMPRESS) += zstd_decompress.o
+obj-$(CONFIG_ZSTD_COMMON) += zstd_common.o
 
-ccflags-y += -O3
+zstd_decompress-y := \
+		zstd_decompress_module.o \
+		decompress/huf_decompress.o \
+		decompress/zstd_ddict.o \
+		decompress/zstd_decompress.o \
+		decompress/zstd_decompress_block.o \
 
-# Object files unique to zstd_compress and zstd_decompress
-zstd_compress-y := fse_compress.o huf_compress.o compress.o
-zstd_decompress-y := huf_decompress.o decompress.o
-
-# These object files are shared between the modules.
-# Always add them to zstd_compress.
-# Unless both zstd_compress and zstd_decompress are built in
-# then also add them to zstd_decompress.
-zstd_compress-y += entropy_common.o fse_decompress.o zstd_common.o
-
-ifneq ($(CONFIG_ZSTD_COMPRESS)$(CONFIG_ZSTD_DECOMPRESS),yy)
-	zstd_decompress-y += entropy_common.o fse_decompress.o zstd_common.o
-endif
+zstd_common-y := \
+		zstd_common_module.o \
+		common/debug.o \
+		common/entropy_common.o \
+		common/error_private.o \
+		common/fse_decompress.o \
+		common/zstd_common.o \

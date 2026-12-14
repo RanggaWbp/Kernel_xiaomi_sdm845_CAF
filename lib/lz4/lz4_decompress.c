@@ -37,7 +37,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <asm/unaligned.h>
+#include <asm/unaligned.h> /* 4.9: no <linux/unaligned.h> yet */
 
 /*-*****************************
  *	Decompression functions
@@ -713,22 +713,22 @@ EXPORT_SYMBOL(LZ4_decompress_safe_continue);
 EXPORT_SYMBOL(LZ4_decompress_fast_continue);
 EXPORT_SYMBOL(LZ4_decompress_safe_usingDict);
 EXPORT_SYMBOL(LZ4_decompress_fast_usingDict);
-#endif
 
 /*-******************************
- *	For backwards compatibility
+ *	For backwards compatibility (local 4.9 wrappers, kept on purpose)
+ *
+ * Upstream 6.18 dropped lz4_decompress() /
+ * lz4_decompress_unknownoutputsize(). Local callers
+ * (crypto/lz4.c, crypto/lz4hc.c, fs/squashfs/lz4_wrapper.c,
+ * lib/decompress_unlz4.c users via LZ4_* directly) still use
+ * the old contract: 0 on success, <0 on error. Kept verbatim
+ * from pre-port local tree (with negative-guard on size_t).
  ********************************/
 int lz4_decompress_unknownoutputsize(const unsigned char *src,
 	size_t src_len, unsigned char *dest, size_t *dest_len)
 {
 	int res = LZ4_decompress_safe(src, dest, src_len, *dest_len);
 
-	/*
-	 * Prior API: 0 on success, negative on error, *dest_len not
-	 * used as output. New API returns bytes written or negative
-	 * error. Map to the prior contract and never store a negative
-	 * value into the size_t output.
-	 */
 	if (res < 0)
 		return -1;
 
@@ -742,10 +742,6 @@ int lz4_decompress(const unsigned char *src, size_t *src_len,
 {
 	int res = LZ4_decompress_fast(src, dest, actual_dest_len);
 
-	/*
-	 * LZ4_decompress_fast returns bytes read from src on success,
-	 * negative on error. Check before storing into size_t.
-	 */
 	if (res < 0)
 		return -1;
 
@@ -754,7 +750,6 @@ int lz4_decompress(const unsigned char *src, size_t *src_len,
 }
 EXPORT_SYMBOL(lz4_decompress);
 
-#ifndef STATIC
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_DESCRIPTION("LZ4 decompressor");
 #endif

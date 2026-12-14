@@ -247,12 +247,20 @@ config LZ4KDR_DECOMPRESS
 config LZ4_DECOMPRESS
 	tristate
 
-config ZSTD_COMPRESS
+config ZSTD_COMMON
 	select XXHASH
 	tristate
 
+config ZSTD_COMPRESS
+	depends on BROKEN
+	select ZSTD_COMMON
+	tristate
+	help
+	  Fase-1 port v6.18: compressor (~7.6k lines) belum masuk.
+	  Decompress-only; enable setelah fase-2 port compress + pemakai.
+
 config ZSTD_DECOMPRESS
-	select XXHASH
+	select ZSTD_COMMON
 	tristate
 
 source "lib/xz/Kconfig"

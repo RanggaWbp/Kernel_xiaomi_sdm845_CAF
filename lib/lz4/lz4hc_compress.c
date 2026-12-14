@@ -764,8 +764,10 @@ int LZ4_saveDictHC(
 }
 EXPORT_SYMBOL(LZ4_saveDictHC);
 
+
 /*-******************************
- *	For backwards compatibility
+ *	For backwards compatibility (local 4.9 wrapper, kept on purpose)
+ * Old contract: 0 on success, <0 on error. Caller: crypto/lz4hc.c.
  ********************************/
 int lz4hc_compress(const unsigned char *src, size_t src_len,
 	unsigned char *dst, size_t *dst_len, void *wrkmem)
@@ -773,13 +775,6 @@ int lz4hc_compress(const unsigned char *src, size_t src_len,
 	*dst_len = LZ4_compress_HC(src, dst, src_len, *dst_len,
 		LZ4HC_DEFAULT_CLEVEL, wrkmem);
 
-	/*
-	 * Prior lz4hc_compress will return -1 in case of error
-	 * and 0 on success
-	 * while new LZ4_compress_HC
-	 * returns 0 in case of error
-	 * and the output length on success
-	 */
 	if (!*dst_len)
 		return -1;
 	else

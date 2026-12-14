@@ -196,6 +196,11 @@ jobs:
           # default compressor -- LZ4 stays default, LZ4KD is selected by
           # hand from Franco Kernel Manager.
           grep -q 'CONFIG_CRYPTO_LZ4KDR=y' out/.config || echo 'CONFIG_CRYPTO_LZ4KDR=y' >> out/.config
+          # ZSTD decompress-only phase-1: no device defconfig selects it,
+          # so inject here or CI never compiles the new lib/zstd.
+          # Compressor stays behind BROKEN until the phase-2 port.
+          grep -q 'CONFIG_ZSTD_DECOMPRESS=y' out/.config || echo 'CONFIG_ZSTD_DECOMPRESS=y' >> out/.config
+          grep -q 'CONFIG_ZSTD_COMMON=y' out/.config || echo 'CONFIG_ZSTD_COMMON=y' >> out/.config
           # LE9UO is ratio-based protection (ANON_MIN_RATIO / CLEAN_MIN_RATIO /
           # CLEAN_LOW_RATIO), not a knob that can be left off: without the
           # symbols the sysctls it documents never exist and the protection
@@ -248,6 +253,8 @@ jobs:
           check_symbol "CONFIG_CRYPTO_LZ4KDR" "y"
           check_symbol "CONFIG_LZ4KDR_COMPRESS" "y"
           check_symbol "CONFIG_LZ4KDR_DECOMPRESS" "y"
+          check_symbol "CONFIG_ZSTD_DECOMPRESS" "y"
+          check_symbol "CONFIG_ZSTD_COMMON" "y"
           check_symbol "CONFIG_ANON_MIN_RATIO" "y"
           check_symbol "CONFIG_ZRAM" "y"
           check_symbol "CONFIG_WIREGUARD" "y"
@@ -587,7 +594,6 @@ jobs:
             echo "- **BORE** CPU scheduler (EEVDF burst-aware vruntime)"
             echo "- **ADIOS** I/O scheduler (adaptive deadline)"
             echo "- **MGLRU** Multi-Gen LRU page reclaim (MGLRU v5 backport)"
-            echo "- **LZ4** zram compressor (lz4 default, synced to upstream lib/lz4)"
             echo "- **LZ4KD** zram compressor v1.3 (Huawei LZ4KD derivative, **selectable, not the default** -- switch with \`echo lz4kdr > /sys/block/zram0/comp_algorithm\` before init, or from Franco Kernel Manager)"
             echo "- **LE9UO** v1.15 ratio-based working-set protection (\`vm.anon_min_ratio\`, \`vm.clean_min_ratio\`, \`vm.clean_low_ratio\`)"
             echo "- **Re-swappiness** v1.3 reworked swappiness heuristic (\`vm.swappiness\`, \`vm.direct_swappiness\`)"

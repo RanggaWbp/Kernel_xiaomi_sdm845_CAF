@@ -36,7 +36,7 @@
 #include "lz4defs.h"
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <asm/unaligned.h>
+#include <asm/unaligned.h> /* 4.9: no <linux/unaligned.h> yet */
 
 static const int LZ4_minLength = (MFLIMIT + 1);
 static const int LZ4_64Klimit = ((64 * KB) + (MFLIMIT - 1));
@@ -935,8 +935,14 @@ int LZ4_compress_fast_continue(LZ4_stream_t *LZ4_stream, const char *source,
 }
 EXPORT_SYMBOL(LZ4_compress_fast_continue);
 
+
 /*-******************************
- *	For backwards compatibility
+ *	For backwards compatibility (local 4.9 wrapper, kept on purpose)
+ *
+ * Upstream 6.18 dropped lz4_compress(). Local callers
+ * (crypto/lz4.c) still use the old contract: 0 on success,
+ * <0 on error, *dst_len in/out. Kept verbatim from pre-port
+ * local tree; body above is upstream-identical.
  ********************************/
 int lz4_compress(const unsigned char *src, size_t src_len,
 	unsigned char *dst, size_t *dst_len, void *wrkmem)
@@ -944,13 +950,6 @@ int lz4_compress(const unsigned char *src, size_t src_len,
 	*dst_len = LZ4_compress_default(src, dst, src_len,
 		LZ4_COMPRESSBOUND(src_len), wrkmem);
 
-	/*
-	 * Prior lz4_compress will return -1 in case of error
-	 * and 0 on success
-	 * while new LZ4_compress_fast/default
-	 * returns 0 in case of error
-	 * and the output length on success
-	 */
 	if (!*dst_len)
 		return -1;
 	else

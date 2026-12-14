@@ -135,7 +135,7 @@ config F2FS_FS_LZ4HC
 
 config F2FS_FS_ZSTD
 	bool "ZSTD compression support"
-	depends on F2FS_FS_COMPRESSION
+	depends on F2FS_FS_COMPRESSION && BROKEN
 	default y
 	help
 	  Support ZSTD compress algorithm, if unsure, say Y.

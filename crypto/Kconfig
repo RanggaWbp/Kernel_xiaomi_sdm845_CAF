@@ -1670,6 +1670,7 @@ config CRYPTO_LZ4KDR
 	  This is the LZ4 high compression mode algorithm.
 
 config CRYPTO_ZSTD
+	depends on BROKEN
 	tristate "Zstd compression algorithm"
 	select CRYPTO_ALGAPI
 	select CRYPTO_ACOMP2
