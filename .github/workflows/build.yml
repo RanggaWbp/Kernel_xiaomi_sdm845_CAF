@@ -201,6 +201,13 @@ jobs:
           # Compressor stays behind BROKEN until the phase-2 port.
           grep -q 'CONFIG_ZSTD_DECOMPRESS=y' out/.config || echo 'CONFIG_ZSTD_DECOMPRESS=y' >> out/.config
           grep -q 'CONFIG_ZSTD_COMMON=y' out/.config || echo 'CONFIG_ZSTD_COMMON=y' >> out/.config
+          # EROFS DEFLATE/ZSTD decompressors (ffe86645): no device defconfig
+          # selects them either, inject here or CI never compiles them.
+          # ZLIB_INFLATE explicit: appends land after olddefconfig, so the
+          # Kconfig `select ZLIB_INFLATE` never re-resolves on its own.
+          grep -q 'CONFIG_ZLIB_INFLATE=y' out/.config || echo 'CONFIG_ZLIB_INFLATE=y' >> out/.config
+          grep -q 'CONFIG_EROFS_FS_ZIP_DEFLATE=y' out/.config || echo 'CONFIG_EROFS_FS_ZIP_DEFLATE=y' >> out/.config
+          grep -q 'CONFIG_EROFS_FS_ZIP_ZSTD=y' out/.config || echo 'CONFIG_EROFS_FS_ZIP_ZSTD=y' >> out/.config
           # LE9UO is ratio-based protection (ANON_MIN_RATIO / CLEAN_MIN_RATIO /
           # CLEAN_LOW_RATIO), not a knob that can be left off: without the
           # symbols the sysctls it documents never exist and the protection
@@ -255,6 +262,9 @@ jobs:
           check_symbol "CONFIG_LZ4KDR_DECOMPRESS" "y"
           check_symbol "CONFIG_ZSTD_DECOMPRESS" "y"
           check_symbol "CONFIG_ZSTD_COMMON" "y"
+          check_symbol "CONFIG_ZLIB_INFLATE" "y"
+          check_symbol "CONFIG_EROFS_FS_ZIP_DEFLATE" "y"
+          check_symbol "CONFIG_EROFS_FS_ZIP_ZSTD" "y"
           check_symbol "CONFIG_ANON_MIN_RATIO" "y"
           check_symbol "CONFIG_ZRAM" "y"
           check_symbol "CONFIG_WIREGUARD" "y"

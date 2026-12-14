@@ -413,7 +413,21 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		return z_erofs_transform_plain(rq, pagepool);
 	if (rq->alg == Z_EROFS_COMPRESSION_LZ4)
 		return z_erofs_decompress_generic(rq, pagepool);
-	/* LZMA (1) not ported: no XZ_DEC_MICROLZMA in 4.9 lib/xz */
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE
+	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE) {
+		rq->inpages = PAGE_ALIGN(rq->pageofs_in + rq->inputsize) >> PAGE_SHIFT;
+		rq->outpages = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		return z_erofs_deflate_decompress(rq, pagepool);
+	}
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
+	if (rq->alg == Z_EROFS_COMPRESSION_ZSTD) {
+		rq->inpages = PAGE_ALIGN(rq->pageofs_in + rq->inputsize) >> PAGE_SHIFT;
+		rq->outpages = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		return z_erofs_zstd_decompress(rq, pagepool);
+	}
+#endif
+	/* LZMA (1) and any unbuilt alg: reject, never silent-corrupt */
 	erofs_err(rq->sb, "unsupported compression algorithm %u", rq->alg);
 	return -EOPNOTSUPP;
 }

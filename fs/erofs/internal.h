@@ -500,6 +500,54 @@ static inline int z_erofs_load_lz4_config(struct super_block *sb,
 }
 #endif	/* !CONFIG_EROFS_FS_ZIP */
 
+struct z_erofs_decompress_req;
+
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE
+int z_erofs_deflate_init(void);
+void z_erofs_deflate_exit(void);
+int z_erofs_load_deflate_config(struct super_block *sb,
+				struct erofs_super_block *dsb,
+				struct z_erofs_deflate_cfgs *dfl, int size);
+int z_erofs_deflate_decompress(struct z_erofs_decompress_req *rq,
+			       struct list_head *pagepool);
+#else
+static inline int z_erofs_deflate_init(void) { return 0; }
+static inline void z_erofs_deflate_exit(void) {}
+static inline int z_erofs_load_deflate_config(struct super_block *sb,
+				struct erofs_super_block *dsb,
+				struct z_erofs_deflate_cfgs *dfl, int size)
+{
+	if (dfl) {
+		erofs_err(sb, "deflate algorithm isn't enabled");
+		return -EINVAL;
+	}
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
+int z_erofs_zstd_init(void);
+void z_erofs_zstd_exit(void);
+int z_erofs_load_zstd_config(struct super_block *sb,
+			     struct erofs_super_block *dsb,
+			     struct z_erofs_zstd_cfgs *zstd, int size);
+int z_erofs_zstd_decompress(struct z_erofs_decompress_req *rq,
+			    struct list_head *pagepool);
+#else
+static inline int z_erofs_zstd_init(void) { return 0; }
+static inline void z_erofs_zstd_exit(void) {}
+static inline int z_erofs_load_zstd_config(struct super_block *sb,
+			     struct erofs_super_block *dsb,
+			     struct z_erofs_zstd_cfgs *zstd, int size)
+{
+	if (zstd) {
+		erofs_err(sb, "zstd algorithm isn't enabled");
+		return -EINVAL;
+	}
+	return 0;
+}
+#endif
+
 #ifdef CONFIG_EROFS_FS_ZIP_LZMA
 int z_erofs_lzma_init(void);
 void z_erofs_lzma_exit(void);

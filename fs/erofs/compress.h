@@ -11,6 +11,7 @@
 struct z_erofs_decompress_req {
 	struct super_block *sb;
 	struct page **in, **out;
+	unsigned int inpages, outpages;
 
 	unsigned short pageofs_in, pageofs_out;
 	unsigned int inputsize, outputsize;
@@ -97,6 +98,28 @@ static inline bool erofs_page_is_managed(const struct erofs_sb_info *sbi,
 /* 4.9 local decompressor: no fixup_insize (LZMA-only upstream) */
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool);
+
+/*
+ * 4.9 stream decompressors (deflate/zstd): no .config/.init/.exit table
+ * or crypto accel locally (upstream-only). Stream pools are created
+ * lazily by their load_*_config() at mount time.
+ */
+struct z_erofs_stream_dctx {
+	struct z_erofs_decompress_req *rq;
+	int no, ni;			/* the current {en,de}coded page # */
+
+	unsigned int avail_out;		/* remaining bytes in the decoded buffer */
+	unsigned int inbuf_pos, inbuf_sz;
+					/* current status of the encoded buffer */
+	u8 *kin, *kout;			/* buffer mapped pointers */
+	void *bounce;			/* bounce buffer for inplace I/Os */
+	bool bounced;			/* is the bounce buffer used now? */
+};
+
+int z_erofs_stream_switch_bufs(struct z_erofs_stream_dctx *dctx, void **dst,
+			       void **src, struct list_head *pgpl);
+int z_erofs_fixup_insize(struct z_erofs_decompress_req *rq, const char *padbuf,
+			 unsigned int padbufsize);
 
 /* LZMA not ported (no XZ_DEC_MICROLZMA in 4.9 lib/xz); dispatch rejects it. */
 #endif
