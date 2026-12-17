@@ -140,9 +140,10 @@ ui_print "--------------------------------------------------------"
 #
 # Event codes from /dev/input/event* (getevent -l):
 #   EV_KEY = 1, KEY_VOLUMEUP = 115, KEY_VOLUMEDOWN = 114
-# value is 1 on press, 0 on release. We only accept presses, and the
-# read is bounded: an unanswered prompt (no buttons / non-interactive
-# flash) falls through to Normal instead of hanging the install.
+# getevent -l prints the key name followed by DOWN on press and UP on
+# release, so only DOWN lines are accepted. The read is bounded: an
+# unanswered prompt (no buttons / non-interactive flash) falls through
+# to Normal after 5 seconds instead of hanging the install.
 #
 # ponytail: busybox getevent line-parsing is string matching, not a
 # structured API. If the output format ever changes the prompt breaks
@@ -153,15 +154,15 @@ if [ -f Image.gz-dtb-oc ]; then
   gpu_choice_ui "--------------------------------------------------------"
   gpu_choice_ui " VolUp          OC     820MHz"
   gpu_choice_ui " VolDown        Normal 710MHz"
-  gpu_choice_ui " No key (10s)   Normal 710MHz"
+  gpu_choice_ui " No key (5s)   Normal 710MHz"
   gpu_choice=""
   gpu_t=0
-  while [ "$gpu_t" -lt 10 ]; do
+  while [ "$gpu_t" -lt 5 ]; do
     gpu_ev=$(timeout 1 getevent -l 2>/dev/null | grep -m1 -E 'KEY_VOLUME(UP|DOWN)' || true)
     case "$gpu_ev" in
       *KEY_VOLUMEUP*DOWN*)
         gpu_choice="oc"; break ;;
-      *KEY_VOLUMEDOWN*value\ 1*)
+      *KEY_VOLUMEDOWN*DOWN*)
         gpu_choice="normal"; break ;;
     esac
     gpu_t=$((gpu_t + 1))
