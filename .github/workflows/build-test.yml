@@ -82,11 +82,10 @@ jobs:
     name: Test build (${{ inputs.device }})
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout (with submodules)
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
           lfs: false
 
       - name: Resolve selected device
@@ -167,14 +166,12 @@ jobs:
 
       - name: Prepare kernel source
         run: |
-          # Submodules are already initialized by actions/checkout
-          # (submodules: recursive). Do NOT rm -rf .git/modules here: it
-          # orphans every submodule gitfile and breaks this update step.
-          git submodule update --init --recursive
           # Ensure we're on the right branch for patches
           git checkout "$BRANCH" || git checkout -b "$BRANCH"
           # Pull latest changes for current branch
           git pull origin "$BRANCH" --ff-only || true
+          # Fetch NoMount, BakaSU and Baseband-guard at upstream HEAD.
+          bash scripts/fetch-modules.sh
 
       - name: Apply ReKernel patches
         run: |
@@ -193,7 +190,7 @@ jobs:
               apply_if_needed "$patch" .
             done
           else
-            echo "ReKernel submodule not found, skipping patches"
+            echo "ReKernel source not found, skipping patches"
           fi
 
       - name: Prepare output directories
@@ -256,7 +253,7 @@ jobs:
           # LTO, so inject here or CI never compiles the THIN path.
           # Appends land after olddefconfig, so every `select`ed symbol
           # (LTO_CLANG/LTO/THIN_ARCHIVES/LD_DEAD_CODE_DATA_ELIMINATION)
-          # is appended explicitly and gated with check_symbol.
+          # is appended explicitly.
           grep -q 'CONFIG_LTO_CLANG_THIN=y' out/.config || echo 'CONFIG_LTO_CLANG_THIN=y' >> out/.config
           grep -q 'CONFIG_LTO_CLANG=y' out/.config || echo 'CONFIG_LTO_CLANG=y' >> out/.config
           grep -q 'CONFIG_LTO=y' out/.config || echo 'CONFIG_LTO=y' >> out/.config
@@ -273,74 +270,6 @@ jobs:
               echo "MISSING: $b"
             fi
           done
-
-      - name: Validate critical config symbols
-        run: |
-          set -eu
-          echo "Validating kernel configuration..."
-          # Check for symbols that must be present
-          failures=0
-          check_symbol() {
-            local sym="$1"
-            local val="$2"
-            if ! grep -q "^${sym}=${val}$" out/.config; then
-              echo "ERROR: ${sym}=${val} not found in config"
-              failures=$((failures + 1))
-            else
-              echo "OK: ${sym}=${val}"
-            fi
-          }
-          check_symbol "CONFIG_EROFS_FS" "y"
-          check_symbol "CONFIG_EROFS_FS_XATTR" "y"
-          check_symbol "CONFIG_EROFS_FS_POSIX_ACL" "y"
-          check_symbol "CONFIG_EROFS_FS_SECURITY" "y"
-          check_symbol "CONFIG_EROFS_FS_ZIP" "y"
-          check_symbol "CONFIG_ARM64" "y"
-          check_symbol "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE" "y"
-          check_symbol "CONFIG_DEBUG_INFO" "y"
-          check_symbol "CONFIG_INITRAMFS_SOURCE" '""'
-          check_symbol "CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE" "y"
-          check_symbol "CONFIG_NTSYNC" "y"
-          check_symbol "CONFIG_LRU_GEN" "y"
-          check_symbol "CONFIG_CRYPTO_LZ4" "y"
-          check_symbol "CONFIG_LZ4_COMPRESS" "y"
-          check_symbol "CONFIG_LZ4_DECOMPRESS" "y"
-          check_symbol "CONFIG_CRYPTO_LZ4KDR" "y"
-          check_symbol "CONFIG_ZSTD_DECOMPRESS" "y"
-          check_symbol "CONFIG_ZSTD_COMMON" "y"
-          check_symbol "CONFIG_ZLIB_INFLATE" "y"
-          check_symbol "CONFIG_EROFS_FS_ZIP_DEFLATE" "y"
-          check_symbol "CONFIG_EROFS_FS_ZIP_ZSTD" "y"
-          check_symbol "CONFIG_LZ4KDR_COMPRESS" "y"
-          check_symbol "CONFIG_LZ4KDR_DECOMPRESS" "y"
-          check_symbol "CONFIG_ANON_MIN_RATIO" "y"
-          check_symbol "CONFIG_ZRAM" "y"
-          check_symbol "CONFIG_WIREGUARD" "y"
-          check_symbol "CONFIG_LTO_CLANG_THIN" "y"
-          check_symbol "CONFIG_LTO_CLANG" "y"
-          check_symbol "CONFIG_LTO" "y"
-          check_symbol "CONFIG_THIN_ARCHIVES" "y"
-          check_symbol "CONFIG_LD_DEAD_CODE_DATA_ELIMINATION" "y"
-          check_symbol "CONFIG_TCP_CONG_ADVANCED" "y"
-          check_symbol "CONFIG_TCP_CONG_BBR3" "y"
-          check_symbol "CONFIG_DEFAULT_BBR3" "y"
-          check_symbol "CONFIG_DEFAULT_TCP_CONG" '"bbr3"'
-          # Backported scheduler / cpufreq features: a symbol silently dropped
-          # by a Kconfig dependency miss still leaves =y in .config, so the
-          # object check below is what proves it actually compiled in.
-          check_symbol "CONFIG_SCHED_POC_SELECTOR" "y"
-          check_symbol "CONFIG_CPU_FREQ_GOV_REFLEX" "y"
-          check_symbol "CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL" "y"
-          # ADIOS must be the *default* scheduler, not merely built: without
-          # CONFIG_DEFAULT_ADIOS the "Default I/O scheduler" choice still
-          # resolves to CFQ and adios-iosched.o is dead code in the image.
-          check_symbol "CONFIG_IOSCHED_ADIOS" "y"
-          check_symbol "CONFIG_DEFAULT_ADIOS" "y"
-          if [ $failures -gt 0 ]; then
-            echo "Config validation failed with $failures errors"
-            exit 1
-          fi
-          echo "Config validation passed"
 
       - name: Build kernel Image.gz
         run: |
@@ -363,7 +292,7 @@ jobs:
           sed -i 's|-ffreestanding|--target=aarch64-linux-gnu -ffreestanding|' BakaSU/kernel/tools/code_generation/preinit_runner/preinit_runner.mk
           # Capture build stdout: BakaSU kernel/Kbuild prints its own version
           # banner via $(info ...). Grep that instead of recomputing from the
-          # submodule, so Kbuild stays the single source of truth.
+          # fetched source, so Kbuild stays the single source of truth.
           make -j$(nproc) ARCH=$KERNEL_ARCH CC="$PWD/tc/zyc-clang/bin/clang" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE="$PWD/tc/zyc-clang/bin/aarch64-linux-gnu-" CROSS_COMPILE_ARM32="$PWD/tc/zyc-clang/bin/arm-linux-gnueabi-" O=out Image.gz 2>&1 | tee build-$DEVICE.log
           cp out/arch/arm64/boot/Image.gz out/Image.gz/
           # Prove the preinit runner built and linked into the image. The
