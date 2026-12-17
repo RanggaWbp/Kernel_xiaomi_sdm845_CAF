@@ -128,3 +128,8 @@ Android.bp
 # local cross-toolchain clones (ProtonClang + AOSP GCC 4.9); CI fetches its own
 tc/
 genheaders
+
+# fetched at build time by scripts/fetch-modules.sh
+/NoMount/
+/Baseband-guard/
+/BakaSU/
