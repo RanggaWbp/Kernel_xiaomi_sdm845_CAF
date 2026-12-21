@@ -422,11 +422,11 @@ retry:
 			if (!error) {
 				touch_atime(&path);
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
-			if (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {
-				error = susfs_open_redirect_spoof_vfs_readlink(inode, buf, bufsiz);
-				if (error != -ENOENT)
-					goto out_readlink_put;
-			}
+				if (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {
+					error = susfs_open_redirect_spoof_vfs_readlink(inode, buf, bufsiz);
+					if (error != -ENOENT)
+						goto out_readlink_put;
+				}
 #endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 			error = inode->i_op->readlink(path.dentry,
 						      buf, bufsiz);
