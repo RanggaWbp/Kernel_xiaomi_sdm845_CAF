@@ -72,7 +72,7 @@ static int f2fs_vm_page_mkwrite(struct vm_area_struct *vma,
 		goto err;
 	}
 
-	if (!f2fs_is_checkpoint_ready(sbi)) {
+	if (f2fs_is_checkpoint_ready(sbi)) {
 		err = -ENOSPC;
 		goto err;
 	}
@@ -1773,7 +1773,7 @@ static long f2fs_fallocate(struct file *file, int mode,
 
 	if (unlikely(f2fs_cp_error(F2FS_I_SB(inode))))
 		return -EIO;
-	if (!f2fs_is_checkpoint_ready(F2FS_I_SB(inode)))
+	if (f2fs_is_checkpoint_ready(F2FS_I_SB(inode)))
 		return -ENOSPC;
 	if (!f2fs_is_compress_backend_ready(inode))
 		return -EOPNOTSUPP;
@@ -4281,7 +4281,7 @@ long f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	if (unlikely(f2fs_cp_error(F2FS_I_SB(file_inode(filp)))))
 		return -EIO;
-	if (!f2fs_is_checkpoint_ready(F2FS_I_SB(file_inode(filp))))
+	if (f2fs_is_checkpoint_ready(F2FS_I_SB(file_inode(filp))))
 		return -ENOSPC;
 
 	return __f2fs_ioctl(filp, cmd, arg);
@@ -4566,7 +4566,7 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	if (unlikely(f2fs_cp_error(F2FS_I_SB(file_inode(file)))))
 		return -EIO;
-	if (!f2fs_is_checkpoint_ready(F2FS_I_SB(file_inode(file))))
+	if (f2fs_is_checkpoint_ready(F2FS_I_SB(file_inode(file))))
 		return -ENOSPC;
 
 	switch (cmd) {

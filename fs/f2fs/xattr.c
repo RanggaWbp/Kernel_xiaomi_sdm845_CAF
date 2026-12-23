@@ -794,7 +794,7 @@ int f2fs_setxattr(struct inode *inode, int index, const char *name,
 
 	if (unlikely(f2fs_cp_error(sbi)))
 		return -EIO;
-	if (!f2fs_is_checkpoint_ready(sbi))
+	if (f2fs_is_checkpoint_ready(sbi))
 		return -ENOSPC;
 
 	err = f2fs_dquot_initialize(inode);
