@@ -23,7 +23,7 @@ sync() { # <dir> <url>
 
 sync NoMount        https://github.com/maxsteeel/nomount
 sync Baseband-guard https://github.com/vc-teahouse/Baseband-guard
-sync BakaSU         https://github.com/Baka-SU/BakaSU
+sync BakaSU         https://github.com/RanggaWbp/BakaSU-MultiManager
 
 test -d NoMount/kernel/src
 test -d Baseband-guard/tracing
