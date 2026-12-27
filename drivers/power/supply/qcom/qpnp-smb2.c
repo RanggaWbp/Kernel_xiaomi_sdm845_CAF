@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/log2.h>
+#include <linux/mutex.h>
 #include <linux/qpnp/qpnp-revid.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
@@ -1649,6 +1650,97 @@ static const struct power_supply_desc batt_psy_desc = {
 	.property_is_writeable = smb2_batt_prop_is_writeable,
 };
 
+static DEFINE_MUTEX(bypass_charging_lock);
+
+static ssize_t bypass_charging_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	bool enabled;
+
+	if (!chg->chg_disable_votable || !chg->pl_disable_votable)
+		return -ENODEV;
+
+	enabled = get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) > 0 &&
+		  get_client_vote(chg->pl_disable_votable, BYPASS_VOTER) > 0;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", enabled);
+}
+
+static ssize_t bypass_charging_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	bool enable, changed = false;
+	int rc;
+
+	rc = kstrtobool(buf, &enable);
+	if (rc)
+		return rc;
+
+	mutex_lock(&bypass_charging_lock);
+
+	if (!chg->chg_disable_votable || !chg->pl_disable_votable) {
+		rc = -ENODEV;
+		goto unlock;
+	}
+
+	if (enable) {
+		/* stop parallel charger first, then main CHG_EN */
+		rc = vote(chg->pl_disable_votable, BYPASS_VOTER, true, 0);
+		if (rc < 0) {
+			dev_err(chg->dev,
+				"bypass: failed to disable parallel charger rc=%d\n",
+				rc);
+			vote(chg->pl_disable_votable, BYPASS_VOTER, false, 0);
+			goto unlock;
+		}
+
+		rc = vote(chg->chg_disable_votable, BYPASS_VOTER, true, 0);
+		if (rc < 0) {
+			dev_err(chg->dev,
+				"bypass: failed to disable charging rc=%d\n",
+				rc);
+			vote(chg->chg_disable_votable, BYPASS_VOTER, false, 0);
+			vote(chg->pl_disable_votable, BYPASS_VOTER, false, 0);
+			goto unlock;
+		}
+	} else {
+		/* re-enable main charging first, then release parallel */
+		rc = vote(chg->chg_disable_votable, BYPASS_VOTER, false, 0);
+		if (rc < 0) {
+			dev_err(chg->dev,
+				"bypass: failed to re-enable charging rc=%d\n",
+				rc);
+			vote(chg->chg_disable_votable, BYPASS_VOTER, true, 0);
+			goto unlock;
+		}
+
+		rc = vote(chg->pl_disable_votable, BYPASS_VOTER, false, 0);
+		if (rc < 0) {
+			dev_err(chg->dev,
+				"bypass: failed to release parallel charger rc=%d\n",
+				rc);
+			vote(chg->pl_disable_votable, BYPASS_VOTER, true, 0);
+			goto unlock;
+		}
+	}
+
+	changed = true;
+
+unlock:
+	mutex_unlock(&bypass_charging_lock);
+	if (changed)
+		power_supply_changed(chg->batt_psy);
+
+	return rc < 0 ? rc : count;
+}
+
+static DEVICE_ATTR(bypass_charging, 0644,
+		bypass_charging_show, bypass_charging_store);
+
 static int smb2_init_batt_psy(struct smb2 *chip)
 {
 	struct power_supply_config batt_cfg = {};
@@ -2963,6 +3055,13 @@ static int smb2_probe(struct platform_device *pdev)
 	rc = smb2_init_batt_psy(chip);
 	if (rc < 0) {
 		pr_err("Couldn't initialize batt psy rc=%d\n", rc);
+		goto cleanup;
+	}
+
+	rc = device_create_file(&chg->batt_psy->dev,
+					&dev_attr_bypass_charging);
+	if (rc) {
+		pr_err("Couldn't create bypass_charging attr rc=%d\n", rc);
 		goto cleanup;
 	}
 

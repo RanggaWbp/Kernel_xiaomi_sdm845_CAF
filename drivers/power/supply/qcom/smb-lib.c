@@ -3867,6 +3867,7 @@ int smblib_set_prop_pd_in_hard_reset(struct smb_charger *chg,
 static int smblib_recover_from_soft_jeita(struct smb_charger *chg)
 {
 	u8 stat_1, stat_2;
+	bool chg_disabled;
 	int rc;
 
 	rc = smblib_read(chg, BATTERY_CHARGER_STATUS_1_REG, &stat_1);
@@ -3883,8 +3884,12 @@ static int smblib_recover_from_soft_jeita(struct smb_charger *chg)
 		return rc;
 	}
 
+	chg_disabled = chg->chg_disable_votable &&
+			get_effective_result(chg->chg_disable_votable);
+
 	if ((chg->jeita_status && !(stat_2 & BAT_TEMP_STATUS_SOFT_LIMIT_MASK) &&
-		((stat_1 & BATTERY_CHARGER_STATUS_MASK) == TERMINATE_CHARGE))) {
+		((stat_1 & BATTERY_CHARGER_STATUS_MASK) == TERMINATE_CHARGE) &&
+		!chg_disabled)) {
 		/*
 		 * We are moving from JEITA soft -> Normal and charging
 		 * is terminated
